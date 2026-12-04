@@ -713,6 +713,11 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncDetailViewport()
 		}
 
+	case tea.PasteMsg:
+		// A paste is its own message, not key presses (paste.go).
+		cmds = append(cmds, m.handlePaste(msg))
+		return m, tea.Batch(cmds...)
+
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":

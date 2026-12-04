@@ -45,6 +45,14 @@ what you see in the bar is always what works right now.
 | `Esc` | Close detail panel / overlay |
 | `q` / `Ctrl+C` | Quit |
 
+Every prompt and filter box in every TUI takes a **bracketed paste**, so an ARN,
+an instance ID, a file path or a log pattern can be pasted rather than typed.
+A paste is routed to whichever input currently has the keyboard, and is
+**dropped** when no input is focused — forwarded to a table instead, its
+characters would replay as navigation keys (`d` deletes an S3 object, `q`
+quits). Two prompts deliberately refuse a paste: the S3 delete confirmation and
+the SQS peek confirmation both exist to make you commit deliberately.
+
 While a scan is running, the header shows real progress (`scanning 23/60` with
 the last pending `service@region` tasks named) instead of a generic spinner,
 and collection errors are surfaced inline: a red `⚠ n errors` badge in the

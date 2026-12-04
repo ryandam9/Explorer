@@ -171,6 +171,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rebuild()
 		return m, waitForChunk(m.ch)
 
+	case tea.PasteMsg:
+		// A paste is its own message, not key presses (paste.go).
+		return m, m.handlePaste(msg)
+
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}

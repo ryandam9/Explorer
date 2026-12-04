@@ -1233,6 +1233,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = msg.err
 		m.loading = false
 
+	case tea.PasteMsg:
+		// A paste is its own message, not key presses (paste.go).
+		cmds = append(cmds, m.handlePaste(msg))
+
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}

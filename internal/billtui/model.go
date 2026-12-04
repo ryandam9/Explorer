@@ -281,6 +281,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case tea.PasteMsg:
+		// A paste is its own message, not key presses (paste.go).
+		return m, m.handlePaste(msg)
+
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
