@@ -436,6 +436,10 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case invocationMsg:
 		mm.handleInvocationMsg(msg)
 
+	case tea.PasteMsg:
+		// A paste is its own message, not key presses (paste.go).
+		cmds = append(cmds, mm.handlePaste(msg))
+
 	case tea.KeyPressMsg:
 		cmds = append(cmds, mm.handleKey(msg)...)
 
