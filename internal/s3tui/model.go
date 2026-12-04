@@ -1818,6 +1818,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.bucketTable.SetWidth(m.tableViewWidth())
 		m.objectTable.SetWidth(m.tableViewWidth())
 
+	case tea.PasteMsg:
+		// Bracketed paste is its own message, not a run of key presses, so it
+		// has to be routed to the focused input explicitly (paste.go).
+		m.handlePaste(msg, &cmds)
+		return m, tea.Batch(cmds...)
+
 	case tea.KeyPressMsg:
 		// Handle modals / overlays first
 		if m.confirmingDelete {
@@ -2172,15 +2178,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			default:
 				m.bucketSearch, cmd = m.bucketSearch.Update(msg)
 				cmds = append(cmds, cmd)
-				// Filter bucket rows
-				query := strings.ToLower(m.bucketSearch.Value())
-				var filtered []table.Row
-				for _, r := range m.allBucketRows {
-					if strings.Contains(strings.ToLower(r[1]), query) {
-						filtered = append(filtered, r)
-					}
-				}
-				m.bucketTable.SetRows(seqRows(filtered))
+				m.filterBucketRows()
 				return m, tea.Batch(cmds...)
 			}
 		}
