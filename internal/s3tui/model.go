@@ -114,6 +114,7 @@ type objectsLoadedMsg struct {
 }
 
 type objectDetailsMsg struct {
+	bucket  string
 	key     string
 	details *ObjectDetails
 	err     error
@@ -172,7 +173,7 @@ type downloadDoneMsg struct {
 }
 
 // downloadTickMsg drives the progress bar refresh while a download is running.
-type downloadTickMsg struct{}
+type downloadTickMsg struct{ progress *DownloadProgress }
 
 type deleteObjectDoneMsg struct {
 	key string
@@ -186,6 +187,7 @@ type errMsg struct{ err error }
 // ---------------------------------------------------------------------------
 
 type Model struct {
+	interactions
 	client *S3Client
 	state  state
 	focus  focus
@@ -421,11 +423,13 @@ type Model struct {
 	// Object download state. downloadDir is resolved once from config; the
 	// progress bar is driven by a ticking poll of downloadState while a
 	// download is in flight.
-	downloadDir     string
-	downloading     bool
-	downloadKey     string
-	downloadPercent float64
-	downloadState   *DownloadProgress
+	downloadDir    string
+	downloading    bool
+	downloadKey    string
+	downloadBucket string
+	downloadQueue  []transfer
+	downloadError  string
+	downloadState  *DownloadProgress
 
 	presignedURL  string
 	showPresigned bool
@@ -510,6 +514,7 @@ func NewModel(ctx context.Context, awsCfg *config.AWSConfig, region, bucket, pre
 	}
 	m.previewMaxBytes = textPreviewCap
 	if cfg != nil {
+		m.layout = cfg.UI.S3Layout
 		m.previewMaxBytes = parsePreviewCap(cfg.App.PreviewMaxSize)
 	}
 	m.settings = ui.NewSettingsModel(0, 0, configPath, cfg)
@@ -623,12 +628,39 @@ func (m *Model) activeTable() *table.Model {
 func (m *Model) initBucketTable() {
 	cols := display.Columns(m.bucketColFields())
 	m.bucketTable = table.New(table.WithColumns(cols), table.WithFocused(true), table.WithHeight(15))
+	m.bucketTable.FormatCell = func(_, col, _ int, value string) string {
+		if col == 1 && m.inBucketSearch {
+			return highlightPreviewTerm(value, m.bucketSearch.Value())
+		}
+		if col == 1 && m.finding {
+			return highlightPreviewTerm(value, m.findInput.Value())
+		}
+		return value
+	}
 	m.applyTableStyle(&m.bucketTable)
 }
 
 func (m *Model) initObjectTable() {
 	cols := m.buildObjectColumns()
 	m.objectTable = table.New(table.WithColumns(cols), table.WithFocused(true), table.WithHeight(10))
+	fields := m.objectColFields()
+	m.objectTable.FormatCell = func(row, col, width int, value string) string {
+		if col == 0 || col > len(fields) {
+			return value
+		}
+		switch fields[col-1].Key {
+		case "name":
+			if m.finding {
+				return highlightPreviewTerm(value, m.findInput.Value())
+			}
+			if row < len(m.objectMaps) && m.changed[m.objectMaps[row]["name"]] {
+				return ui.SuccessStyle().Render(value)
+			}
+		case "size":
+			return strings.Repeat(" ", max(0, width-ansi.StringWidth(value))) + value
+		}
+		return value
+	}
 	m.applyTableStyle(&m.objectTable)
 }
 
@@ -731,7 +763,7 @@ func (m *Model) updateObjectColumns() {
 			fixedW += f.Width
 		}
 	}
-	nameWidth := max(18, m.tableViewWidth()-fixedW-padding)
+	nameWidth := max(18, m.objectWidth()-fixedW-padding-2)
 	cols := make([]table.Column, 0, len(fields)+1)
 	cols = append(cols, table.Column{Title: "#", Width: 4})
 	for _, f := range fields {
@@ -817,9 +849,10 @@ func (m *Model) ensureBucketDetails(bucket string) tea.Cmd {
 func (m *Model) fetchObjectDetails(key string) tea.Cmd {
 	m.detailsLoading = true
 	bucket := m.bucket
+	client := m.client
 	return func() tea.Msg {
-		details, err := m.client.GetObjectDetails(bucket, key)
-		return objectDetailsMsg{
+		details, err := client.GetObjectDetails(bucket, key)
+		return objectDetailsMsg{bucket: bucket,
 			key:     key,
 			details: details,
 			err:     err,
@@ -1193,10 +1226,8 @@ func listBucketsErrorStatus(err error) string {
 }
 
 func (m *Model) loadBuckets() tea.Cmd {
-	// Reset for a clean run (handles refresh too).
-	m.loading = true
-	m.allBucketRows = nil
-	m.bucketTable.SetRows(nil)
+	id := m.beginListing()
+	m.refreshing = len(m.bucketTable.Rows()) > 0
 	m.statusMsg = ""
 
 	// s3:ListBuckets is a global call that returns every bucket the account
@@ -1213,7 +1244,7 @@ func (m *Model) loadBuckets() tea.Cmd {
 		} else {
 			slog.Info("Listed S3 buckets", "count", len(buckets))
 		}
-		return bucketsScannedMsg{buckets: buckets, err: err}
+		return listingResult{id, bucketsScannedMsg{buckets: buckets, err: err}}
 	}
 }
 
@@ -1285,15 +1316,14 @@ func (m *Model) fetchBucketRegions() tea.Cmd {
 }
 
 func (m *Model) loadObjects() tea.Cmd {
-	m.loading = true
-	m.objectsNextToken = nil
+	id := m.beginListing()
 	flat := m.flatMode
 	prefix := m.prefix
 	bucket := m.bucket
 	client := m.client
 	return func() tea.Msg {
 		slog.Info("Listing S3 objects", "bucket", bucket, "prefix", prefix, "flat", flat)
-		return fetchObjectWindow(client, bucket, prefix, flat, nil, false)
+		return listingResult{id, fetchObjectWindow(client, bucket, prefix, flat, nil, false)}
 	}
 }
 
@@ -1303,14 +1333,15 @@ func (m *Model) loadMoreObjects() tea.Cmd {
 	if m.objectsNextToken == nil {
 		return nil
 	}
-	m.loading = true
+	id := m.beginListing()
+	m.appending = true
 	token := m.objectsNextToken
 	flat := m.flatMode
 	prefix := m.prefix
 	bucket := m.bucket
 	client := m.client
 	return func() tea.Msg {
-		return fetchObjectWindow(client, bucket, prefix, flat, token, true)
+		return listingResult{id, fetchObjectWindow(client, bucket, prefix, flat, token, true)}
 	}
 }
 
@@ -1472,16 +1503,15 @@ func resolveDownloadDir(cfg *config.Config) string {
 	return dir
 }
 
-func (m *Model) downloadObjectCmd(key string) tea.Cmd {
-	bucket := m.bucket
-	dir := m.downloadDir
-	ds := m.downloadState
+func (m *Model) downloadObjectCmd(job transfer) tea.Cmd {
+	bucket, key, client := job.bucket, job.key, job.client
+	dir, ds := m.downloadDir, m.downloadState
 	return func() tea.Msg {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return downloadDoneMsg{key: key, dir: dir, err: fmt.Errorf("create directory %q: %w", dir, err)}
 		}
 		localPath := uniquePath(dir, filepath.Base(key))
-		err := m.client.DownloadObject(bucket, key, localPath, ds)
+		err := client.DownloadObject(bucket, key, localPath, ds)
 		return downloadDoneMsg{key: key, path: localPath, dir: dir, err: err}
 	}
 }
@@ -1504,9 +1534,9 @@ func uniquePath(dir, base string) string {
 }
 
 // downloadTickCmd schedules the next progress-bar refresh.
-func downloadTickCmd() tea.Cmd {
+func downloadTickCmd(progress *DownloadProgress) tea.Cmd {
 	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg {
-		return downloadTickMsg{}
+		return downloadTickMsg{progress}
 	})
 }
 
@@ -1534,21 +1564,15 @@ func (m *Model) isWaiting() bool {
 }
 
 func (m *Model) startSpinner() tea.Cmd {
-	return func() tea.Msg {
-		return m.spinner.Tick()
-	}
+	spin := m.spinner
+	return func() tea.Msg { return spin.Tick() }
 }
 
 func (m *Model) loadingLine(message string) string {
-	return lipgloss.JoinHorizontal(lipgloss.Center, m.spinner.View(), " ", message)
-}
-
-func (m *Model) loadingBox(message, detail string) string {
-	lines := []string{m.loadingLine(message)}
-	if detail != "" {
-		lines = append(lines, "", ui.MutedStyle().Render(detail))
+	if m.reduced() {
+		return "… " + message
 	}
-	return ui.LoadingBoxStyle().Render(lipgloss.JoinVertical(lipgloss.Center, lines...))
+	return lipgloss.JoinHorizontal(lipgloss.Center, m.spinner.View(), " ", message)
 }
 
 func (m *Model) selectedObjectKey() (string, bool) {
@@ -1571,6 +1595,7 @@ func (m *Model) selectedObjectKey() (string, bool) {
 // leaving the panel (and the on-demand fetch's result-matching) pointing at the
 // object that *used* to be there.
 func (m *Model) syncSelectionDetails() {
+	m.metaPage = 0
 	// A pending error belongs to the row that was selected when it happened.
 	m.detailsErr = nil
 	key, ok := m.selectedObjectKey()
@@ -1660,6 +1685,7 @@ func (m *Model) commitModSince() {
 
 // startFind opens the type-ahead jump prompt for the current list.
 func (m *Model) startFind() {
+	m.searchOrigin = m.activeTableForFind().Cursor()
 	m.finding = true
 	m.focus = focusFind
 	m.findMatches = 0
@@ -1671,6 +1697,9 @@ func (m *Model) startFind() {
 func (m *Model) closeFind() {
 	m.finding = false
 	m.findInput.Blur()
+	if t := m.activeTableForFind(); t != nil {
+		t.UpdateViewport()
+	}
 	if m.state == stateBucketList {
 		m.focus = focusBuckets
 	} else {
@@ -1687,6 +1716,9 @@ func (m *Model) jumpToMatch(query string, start, dir int) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" || len(names) == 0 {
 		m.findMatches = 0
+		if t := m.activeTableForFind(); t != nil {
+			t.UpdateViewport()
+		}
 		return
 	}
 	matches := 0
@@ -1697,6 +1729,9 @@ func (m *Model) jumpToMatch(query string, start, dir int) {
 	}
 	m.findMatches = matches
 	if matches == 0 {
+		if t := m.activeTableForFind(); t != nil {
+			t.UpdateViewport()
+		}
 		return
 	}
 
@@ -1712,6 +1747,7 @@ func (m *Model) jumpToMatch(query string, start, dir int) {
 		idx := ((start+dir*i)%n + n) % n
 		if strings.Contains(strings.ToLower(names[idx]), q) {
 			tbl.SetCursor(idx)
+			m.syncListSelection()
 			return
 		}
 	}
@@ -1734,7 +1770,67 @@ func (m *Model) activeTableForFind() *table.Model {
 // ---------------------------------------------------------------------------
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch v := msg.(type) {
+	case clearChanged:
+		if int(v) == m.listingID {
+			m.changed = nil
+			m.objectTable.UpdateViewport()
+		}
+		return m, nil
+	case listingResult:
+		if v.generation != m.listingID {
+			return m, nil
+		}
+		msg = v.result
+	case ui.MotionTick:
+		return m, m.motion.Advance(v)
+	case dismissToast:
+		if int(v) == m.toastID {
+			m.toast = ""
+		}
+		return m, nil
+	}
+	before, selected, oldState := m.here(), m.currentName(), m.state
+	line := m.objectTable.CursorLine()
+	oldID, oldStatus := m.listingID, m.statusMsg
+	wasLoading := m.loading
 	model, cmd := m.update(msg)
+	if oldState == stateObjectList && (before != m.here() || m.state == stateBucketList) && !wasLoading {
+		m.remember(before, position{selected, line})
+		if m.state == stateBucketList {
+			m.returnBucket = before.bucket
+		}
+	}
+	if oldID != m.listingID && m.state == stateObjectList {
+		if oldState == stateBucketList {
+			m.detailsLoading = false
+			m.objectDetailsCache = make(map[string]*ObjectDetails)
+		}
+		if oldStatus == m.statusMsg {
+			m.statusMsg = ""
+		}
+		if !m.refreshing && !m.appending {
+			m.objectMaps = nil
+			m.objectMapsAll = nil
+			m.objectsNextToken = nil
+			m.objectTable.SetRows(nil)
+			m.objCount = 0
+			m.totalSize = 0
+			m.syncSelectionDetails()
+		}
+	}
+	if wasLoading && !m.loading && m.err == nil && m.statusMsg == "" {
+		cmd = tea.Batch(cmd, m.motion.Start(m.reduced()))
+	}
+	if m.confirmation != "" {
+		cmd = tea.Batch(cmd, m.notify(m.confirmation))
+		m.confirmation = ""
+	}
+	if !m.loading {
+		m.refreshing = false
+		m.appending = false
+	}
+
 	if !m.shortScreen() || m.state != stateObjectList {
 		m.compactDetails = false
 	}
@@ -1744,7 +1840,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.layoutTables()
 	switch m.state {
 	case stateObjectList:
-		m.objectTable.EnsureCursorVisible()
+		if m.restoreLine != nil {
+			m.objectTable.RestoreCursorLine(*m.restoreLine)
+			m.restoreLine = nil
+		} else {
+			m.objectTable.EnsureCursorVisible()
+		}
 	case stateBucketList:
 		m.bucketTable.EnsureCursorVisible()
 	}
@@ -1756,8 +1857,19 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	spinnerTickScheduled := false
 
+	if m.palette != nil {
+		switch k := msg.(type) {
+		case tea.KeyPressMsg:
+			if k.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			return m.handleCommand(msg)
+		case tea.PasteMsg:
+			return m.handleCommand(msg)
+		}
+	}
 	// Route all events to the shared settings panel while it is open.
-	if m.showSettings {
+	if m.showSettings && settingsInput(msg) {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
 			if msg.String() == "esc" && !m.settings.EditMode() {
@@ -1766,7 +1878,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case ui.SettingsSavedMsg:
 			m.showSettings = false
-			m.statusMsg = "Theme saved: " + msg.Theme
+			m.confirmation = "Theme saved: " + msg.Theme
 			m.restyleForTheme()
 			return m, nil
 		case ui.SettingsErrMsg:
@@ -1801,6 +1913,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.metaPage = 0
+		if m.showSettings {
+			m.settings, cmd = m.settings.Update(msg)
+			cmds = append(cmds, cmd)
+		}
 
 		if m.showCSV {
 			m.layoutCSVTable()
@@ -1816,7 +1933,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// name column stretches to fill the rest of the panel exactly.
 		m.bucketTable.SetColumns([]table.Column{
 			{Title: "#", Width: 4},
-			{Title: "Name", Width: max(20, m.tableViewWidth()-42-8)},
+			{Title: "Name", Width: max(20, m.tableViewWidth()-42-8-2)},
 			{Title: "Region", Width: 16},
 			{Title: "Creation Date", Width: 22},
 		})
@@ -1826,7 +1943,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Constrain both tables to the visible width: columns that do not fit
 		// scroll horizontally (< / >) instead of overflowing the panel.
 		m.bucketTable.SetWidth(m.tableViewWidth())
-		m.objectTable.SetWidth(m.tableViewWidth())
+		m.objectTable.SetWidth(m.objectWidth())
+		m.bucketSearch.SetWidth(max(5, min(40, m.width/3)))
+		m.findInput.SetWidth(max(5, min(40, m.width/3)))
+		m.prefixInput.SetWidth(max(5, m.width-16))
 
 	case tea.PasteMsg:
 		// Bracketed paste is its own message, not a run of key presses, so it
@@ -1841,7 +1961,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc", "enter", "q":
 				m.compactDetails = false
 				return m, nil
-			case "d", "ctrl+c":
+			case "d", "ctrl+c", "[", "]":
 				// Allow metadata retries and the global interrupt.
 			default:
 				return m, nil
@@ -2123,6 +2243,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.finding {
 			switch msg.String() {
 			case "esc", "enter":
+				if msg.String() == "esc" {
+					m.activeTableForFind().SetCursor(m.searchOrigin)
+					m.syncListSelection()
+				}
 				m.closeFind()
 				return m, nil
 			case "down", "ctrl+n":
@@ -2153,9 +2277,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.inBucketSearch = false
 				m.bucketSearch.Blur()
 				m.bucketSearch.SetValue("")
+				m.focus = focusBuckets
 				// Restore full bucket list
 				if len(m.allBucketRows) > 0 {
 					m.bucketTable.SetRows(seqRows(m.allBucketRows))
+					m.bucketTable.SetCursor(m.searchOrigin)
+					m.syncListSelection()
 				}
 				return m, nil
 			case "enter":
@@ -2164,6 +2291,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(rows) > 0 {
 					name := rows[0][1]
 					m.inBucketSearch = false
+					m.bucketTable.SetRows(seqRows(m.allBucketRows))
 					m.bucketSearch.Blur()
 					m.bucketSearch.SetValue("")
 					m.bucket = name
@@ -2193,8 +2321,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmds = append(cmds, m.loadObjects())
 					return m, tea.Batch(cmds...)
 				}
-				m.inBucketSearch = false
-				m.bucketSearch.Blur()
+				// Keep an empty filter editable until the user cancels.
 				return m, nil
 			default:
 				m.bucketSearch, cmd = m.bucketSearch.Update(msg)
@@ -2280,8 +2407,32 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// Prevent actions against a stale selection while changing location.
+		if (m.loading || m.err != nil) && msg.String() != "esc" && !(m.err != nil && msg.String() == "r") {
+			return m, nil
+		}
 		// State-specific keys
 		switch msg.String() {
+		case "[", "]":
+			if m.state == stateObjectList && m.selectedDetails != nil && (!m.shortScreen() || m.compactDetails) {
+				if msg.String() == "[" {
+					m.metaPage = max(0, m.metaPage-1)
+				} else {
+					m.metaPage = min(m.metaPage+1, m.metadataPageCount()-1)
+				}
+			}
+			return m, nil
+		case "ctrl+k":
+			m.openCommands()
+			return m, m.motion.Start(m.reduced())
+		case "ctrl+l":
+			m.cycleLayout()
+			return m, nil
+		case "*":
+			if m.state == stateObjectList {
+				m.toggleStar()
+			}
+			return m, nil
 		case ">", ".":
 			if t := m.activeTable(); t != nil {
 				t.ScrollRight()
@@ -2295,6 +2446,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 		case "esc":
+			if m.downloadError != "" && !m.downloading && !m.loading && m.err == nil {
+				m.downloadError = ""
+				return m, nil
+			}
+			m.objectPathFallback, m.objectJumpTarget = "", ""
 			m.err = nil
 			if m.state == stateObjectList {
 				if m.prefix != "" {
@@ -2323,6 +2479,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "/":
 			if m.state == stateBucketList {
+				m.searchOrigin = m.bucketTable.Cursor()
 				m.inBucketSearch = true
 				m.focus = focusBucketSearch
 				// Save all rows for restore
@@ -2365,7 +2522,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// which can lag the cursor after a sort) so "d" always fetches an
 				// uncached object. Return so "d" isn't also forwarded to the table
 				// (its keymap binds d to half-page-down).
-				if key, ok := m.selectedObjectKey(); ok && m.objectDetailsCache[key] == nil && !m.detailsLoading {
+				if key, ok := m.selectedObjectKey(); ok && (m.objectDetailsCache[key] == nil || m.objectDetailsCache[key].LoadError != "") && !m.detailsLoading {
 					m.detailsErr = nil // clear any prior failure before retrying
 					cmds = append(cmds, m.fetchObjectDetails(key))
 				}
@@ -2427,6 +2584,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, m.loadBuckets())
 			} else if m.state == stateObjectList {
 				cmds = append(cmds, m.loadObjects())
+				m.refreshing = len(m.objectMaps) > 0
 			}
 
 		case "M":
@@ -2448,7 +2606,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if path, err := m.exportObjectsCSV(); err != nil {
 					m.statusMsg = "CSV export failed: " + err.Error()
 				} else {
-					m.statusMsg = "Exported " + path
+					m.confirmation = "Exported " + path
 				}
 			}
 
@@ -2481,9 +2639,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if url != "" {
 				_ = clipboard.WriteAll(url)
 				if consolelink.CanOpenBrowser() && consolelink.Open(url) == nil {
-					m.statusMsg = "Opened in browser · copied console URL"
+					m.confirmation = "Opened in browser · copied console URL"
 				} else {
-					m.statusMsg = "Copied console URL"
+					m.confirmation = "Copied console URL"
 				}
 				return m, nil
 			}
@@ -2494,9 +2652,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					uri := fmt.Sprintf("s3://%s/%s", m.bucket, key)
 					arn := fmt.Sprintf("arn:aws:s3:::%s/%s", m.bucket, key)
 					m.copyContent = uri + "\n" + arn
-					// Ignore clipboard error silently
-					_ = clipboard.WriteAll(uri)
-					m.copyMenuActive = true
+					if err := clipboard.WriteAll(uri); err != nil {
+						m.statusMsg = ""
+						m.copyMenuActive = true
+					} else {
+						m.confirmation = "Copied S3 URI"
+					}
 					return m, nil
 				}
 			}
@@ -2509,17 +2670,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 		case "D":
-			if m.state == stateObjectList && m.focus == focusObjects && !m.downloading {
+			if m.state == stateObjectList && m.focus == focusObjects {
 				if key, ok := m.selectedObjectKey(); ok {
-					m.downloading = true
-					m.downloadKey = key
-					m.downloadPercent = 0
-					m.downloadState = &DownloadProgress{}
-					cmds = append(cmds, m.downloadObjectCmd(key), downloadTickCmd())
-					m.statusMsg = ""
+					return m, m.queueDownload(transfer{m.bucket, key, m.client})
 				}
 			}
-
 		case "x":
 			if m.state == stateObjectList && m.focus == focusObjects && m.allowDelete {
 				if key, ok := m.selectedObjectKey(); ok {
@@ -2591,7 +2746,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = listBucketsErrorStatus(msg.err)
 			break
 		}
-		m.allBucketRows = m.allBucketRows[:0]
+		target := m.returnBucket
+		if target == "" {
+			target = m.bucket
+		}
+		m.returnBucket = ""
+		m.allBucketRows = nil
 		pending := false
 		for _, b := range msg.buckets {
 			name, region, dateStr := bucketRow(b)
@@ -2610,13 +2770,14 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if count := len(m.allBucketRows); count == 0 {
 			m.statusMsg = "No accessible buckets found. Check IAM permissions."
 		} else {
-			m.statusMsg = fmt.Sprintf("%d bucket(s) found", count)
-			if m.bucket == "" {
-				// On-demand: select the first bucket but don't fetch its summary until
-				// the user opens the detail view with "d".
-				m.bucket = m.allBucketRows[0][1]
-				m.selectedBucketDetails = m.bucketDetailsCache[m.bucket]
+			for i, row := range m.allBucketRows {
+				if row[1] == target {
+					m.bucketTable.SetCursor(i)
+					break
+				}
 			}
+			m.syncListSelection()
+
 			if pending {
 				cmds = append(cmds, m.fetchBucketRegions())
 			}
@@ -2625,12 +2786,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case bucketRegionMsg:
 		m.bucketRegionCache[msg.name] = msg.region
 		rows := m.bucketTable.Rows()
-		if msg.idx < len(rows) {
+		if msg.idx < len(rows) && rows[msg.idx][1] == msg.name {
 			rows[msg.idx][2] = msg.region
 			m.bucketTable.SetRows(seqRows(rows))
 		}
 		// Also update allBucketRows
-		if msg.idx < len(m.allBucketRows) {
+		if msg.idx < len(m.allBucketRows) && m.allBucketRows[msg.idx][1] == msg.name {
 			m.allBucketRows[msg.idx][2] = msg.region
 		}
 
@@ -2638,18 +2799,27 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loading = false
 		m.err = nil
 		m.objectsNextToken = msg.nextToken
+		restore := m.positions[m.here()]
+		if msg.appended || m.refreshing {
+			restore = position{m.currentName(), m.objectTable.CursorLine()}
+		}
 		if msg.appended {
 			// "Load more": extend the current view, keep the selection.
 			m.objCount += msg.count
 			m.totalSize += msg.size
 			m.objectMapsAll = append(m.objectMapsAll, msg.maps...)
 			m.applyObjectFilter()
+			m.restoreSelection(restore)
 			break
+		}
+		if m.refreshing {
+			cmds = append(cmds, m.markChanges(msg.maps))
 		}
 		m.objCount = msg.count
 		m.totalSize = msg.size
 		m.objectMapsAll = msg.maps
 		m.applyObjectFilter()
+		m.restoreSelection(restore)
 
 		// A "/"-jump path without a trailing slash was loaded as a folder. An
 		// empty result means it wasn't one — retry it as a full object key:
@@ -2670,8 +2840,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if target := m.objectJumpTarget; target != "" {
 			m.objectJumpTarget = ""
 			if idx := objectRowIndex(m.objectMaps, target); idx >= 0 {
+				m.restoreLine = nil
 				m.objectTable.SetCursor(idx)
-				m.statusMsg = "Jumped to " + target
+				m.confirmation = "Jumped to " + target
 			} else {
 				m.statusMsg = fmt.Sprintf("No object or folder named %q in %s", target, displayPrefix(m.prefix))
 			}
@@ -2682,6 +2853,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncSelectionDetails()
 
 	case objectDetailsMsg:
+		if msg.bucket != "" && msg.bucket != m.bucket {
+			return m, nil
+		}
 		m.detailsLoading = false
 		if msg.err == nil && msg.details != nil {
 			m.objectDetailsCache[msg.key] = msg.details // serve revisits from cache
@@ -2761,29 +2935,27 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case downloadTickMsg:
-		if m.downloading && m.downloadState != nil {
-			if total := m.downloadState.Total(); total > 0 {
-				m.downloadPercent = float64(m.downloadState.Written()) / float64(total)
-			}
-			cmds = append(cmds, downloadTickCmd())
+		if m.downloading && msg.progress == m.downloadState {
+			cmds = append(cmds, downloadTickCmd(msg.progress))
 		}
-
 	case downloadDoneMsg:
 		m.downloading = false
 		m.downloadState = nil
 		if msg.err != nil {
-			m.downloadPercent = 0
-			m.statusMsg = fmt.Sprintf("Download error: %s", summarizeS3Error(msg.err))
+			m.downloadError = fmt.Sprintf("Download failed · %s · %s", filepath.Base(msg.key), summarizeS3Error(msg.err))
 		} else {
-			m.downloadPercent = 1
-			m.statusMsg = fmt.Sprintf("Object %s is downloaded to %s", filepath.Base(msg.key), msg.dir)
+			m.confirmation = "Downloaded " + msg.path
 		}
-
+		if len(m.downloadQueue) > 0 {
+			next := m.downloadQueue[0]
+			m.downloadQueue = m.downloadQueue[1:]
+			cmds = append(cmds, m.startDownload(next))
+		}
 	case deleteObjectDoneMsg:
 		if msg.err != nil {
 			m.statusMsg = fmt.Sprintf("Delete error: %s", summarizeS3Error(msg.err))
 		} else {
-			m.statusMsg = fmt.Sprintf("Deleted: %s", msg.key)
+			m.confirmation = fmt.Sprintf("Deleted: %s", msg.key)
 			cmds = append(cmds, m.loadObjects())
 		}
 
@@ -2795,7 +2967,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// unrelated listing.
 		m.objectPathFallback = ""
 		m.objectJumpTarget = ""
-		m.err = msg.err
+		if m.refreshing || m.appending {
+			m.statusMsg = "Listing failed: " + summarizeS3Error(msg.err)
+		} else {
+			m.err = msg.err
+		}
 	}
 
 	// Route table updates
@@ -2908,17 +3084,9 @@ func (m *Model) viewString() string {
 			Padding(1, 2).
 			Width(maxErrW + 2).
 			Align(lipgloss.Center).
-			Render(fmt.Sprintf("Failed to access bucket: %s\n\n%s\n\nPress [Esc] to return to the bucket list.", m.bucket, ui.ErrorStyle().Render(m.err.Error())))
+			Render(fmt.Sprintf("Failed to access bucket: %s\n\n%s\n\nPress [r] to retry or [Esc] to go back.", m.bucket, ui.ErrorStyle().Render(m.err.Error())))
 
 		content = lipgloss.Place(m.width-4, m.height-10, lipgloss.Center, lipgloss.Center, errBox)
-	} else if m.loading {
-		message := "Listing buckets…"
-		detail := "Fetching your S3 buckets and their regions."
-		if m.state == stateObjectList {
-			message = "Loading objects…"
-			detail = fmt.Sprintf("Bucket: %s   Prefix: %s", m.bucket, displayPrefix(m.prefix))
-		}
-		content = lipgloss.Place(m.width-4, m.height-10, lipgloss.Center, lipgloss.Center, m.loadingBox(message, detail))
 	} else {
 		if m.state == stateBucketList {
 			content = m.bucketListView()
@@ -2944,52 +3112,11 @@ func (m *Model) viewString() string {
 		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Center, m.deleteConfirmView())
 	}
 
-	// Bucket search overlay (drawn on top of bucket list)
-	if m.inBucketSearch {
-		searchBox := lipgloss.NewStyle().
-			BorderStyle(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color(ui.ColorBorderFocus())).
-			Foreground(lipgloss.Color(ui.ColorText())).
-			Padding(0, 1).
-			Render(lipgloss.JoinVertical(lipgloss.Left,
-				ui.BoldStyle().Render("Search buckets:"),
-				m.bucketSearch.View(),
-				ui.MutedStyle().Render("[Enter] Select first  [Esc] Cancel"),
-			))
-		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Top, searchBox)
+	body := content
+	if m.layout != "focus" {
+		body = lipgloss.JoinVertical(lipgloss.Left, header, m.rail(), "", content)
 	}
-
-	// Type-ahead jump prompt — anchored at the bottom so it never hides the row
-	// it just jumped to.
-	if m.finding {
-		matchNote := ui.MutedStyle().Render("no match")
-		if m.findMatches > 0 {
-			suffix := "es"
-			if m.findMatches == 1 {
-				suffix = ""
-			}
-			matchNote = ui.SuccessStyle().Render(fmt.Sprintf("%d match%s", m.findMatches, suffix))
-		} else if strings.TrimSpace(m.findInput.Value()) == "" {
-			matchNote = ""
-		}
-		jumpBox := lipgloss.NewStyle().
-			BorderStyle(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color(ui.ColorBorderFocus())).
-			Foreground(lipgloss.Color(ui.ColorText())).
-			Padding(0, 1).
-			Render(lipgloss.JoinVertical(lipgloss.Left,
-				lipgloss.JoinHorizontal(lipgloss.Left, ui.BoldStyle().Render("Jump to: "), m.findInput.View(), "  ", matchNote),
-				ui.MutedStyle().Render("[↑/↓] next/prev match   [Enter] keep   [Esc] cancel"),
-			))
-		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Bottom, jumpBox)
-	}
-
-	out := m.pinStatusBar(lipgloss.JoinVertical(lipgloss.Left,
-		header,
-		ui.FeatherRail(max(12, m.width-4)),
-		"",
-		content,
-	), m.renderStatusBar())
+	out := m.pinStatusBar(body, m.renderStatusBar())
 	if m.showSettings {
 		// HUD-style: float the fixed-size console over the live app.
 		out = ui.OverlayCenter(out, m.settings.View(), m.width, m.height)
@@ -3004,7 +3131,7 @@ func (m *Model) viewString() string {
 			out = ui.ClipToSize(out, m.width, m.height)
 		}
 	}
-	return out
+	return m.decorate(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3045,11 +3172,16 @@ const s3DetailsHeight = 10
 // bottom (see pinStatusBar). Measured from the rendered header, not assumed.
 func (m *Model) bodyHeight() int {
 	const topMargin, rail, blank, gap, status = 1, 1, 1, 1, 1
+	if m.layout == "focus" {
+		return m.height - topMargin - gap - status
+	}
 	return m.height - topMargin - lipgloss.Height(m.headerView()) - rail - blank - gap - status
 }
 
 // Reserve room for the list before allocating twelve rows to details.
-func (m *Model) shortScreen() bool { return m.height > 0 && m.height < 30 }
+func (m *Model) shortScreen() bool {
+	return m.layout == "focus" || m.layout == "compact" || (m.height > 0 && m.height < 30)
+}
 
 // layoutTables sizes the bucket and object tables so their screens fill the
 // terminal exactly, with the status bar on the last row. It re-measures the
@@ -3073,17 +3205,15 @@ func (m *Model) layoutTables() {
 		m.bucketTable.SetHeight(h)
 	}
 
-	// Object list: breadcrumb, blank, prefix line (plus the modified-since
-	// line when set), blank, the table panel (plus the "more objects" note),
-	// blank, then the two details panels side by side.
-	chrome := 1 + 1 + 1 + 1 + panelBorder
-	if detailsPanel > 0 {
+	// A single location row doubles as the path editor.
+	chrome := 2 + panelBorder
+	if detailsPanel > 0 && !m.wide() {
 		chrome += 1 + detailsPanel
 	}
 	if m.modSinceLine() != "" {
 		chrome++
 	}
-	if len(m.objectMaps) > 0 && m.objectsNextToken != nil {
+	if m.objectsNextToken != nil {
 		chrome++
 	}
 	if h := max(3, avail-chrome); h != m.objectTableH {
@@ -3136,37 +3266,22 @@ func (m *Model) renderStatusBar() string {
 			left = fmt.Sprintf("Buckets: %d", len(m.allBucketRows))
 		}
 	case stateObjectList:
-		if m.downloading {
-			ds := m.downloadState
-			var sizeInfo string
-			if ds != nil && ds.Total() > 0 {
-				sizeInfo = fmt.Sprintf(" %s / %s", formatSize(ds.Written()), formatSize(ds.Total()))
-			}
-			left = fmt.Sprintf("Downloading %s %s%s", filepath.Base(m.downloadKey), ui.ProgressBar(m.downloadPercent, 30), sizeInfo)
-		} else if m.statusMsg != "" {
+		if m.statusMsg != "" {
 			left = m.statusMsg
 		} else {
-			objects := fmt.Sprintf("%d", m.objCount)
-			if m.objectsNextToken != nil {
-				// Be honest about the page window: the bucket has more keys
-				// than are on screen.
-				objects += "+ (truncated — L loads more)"
-			}
-			left = fmt.Sprintf("Bucket: %s  |  Objects: %s  |  Size: %s", m.bucket, objects, formatSize(m.totalSize))
-			if m.prefix != "" {
-				left += fmt.Sprintf("  |  Prefix: %s", m.prefix)
-			}
-			if m.flatMode {
-				left += "  [FLAT]"
-			}
-			if m.showVersions {
-				left += "  [VERSIONS]"
-			}
+			left = fmt.Sprintf("%d/%d", min(len(m.objectMaps), m.objectTable.Cursor()+1), len(m.objectMaps))
 		}
 	default:
 		left = m.statusMsg
 	}
 
+	if s := m.listStatus(); s != "" {
+		left = s
+	} else if m.downloading {
+		left = m.transferStatus(barWidth*2/3 - 4)
+	} else if m.downloadError != "" {
+		left = ui.ErrorStyle().Render("Esc dismiss · " + m.downloadError)
+	}
 	return ui.StatusBar(barWidth, left, m.statusHints())
 }
 
@@ -3177,6 +3292,12 @@ func (m *Model) renderStatusBar() string {
 func (m *Model) statusHints() []ui.KeyHint {
 	// Overlays and inputs capture the keyboard, so only their keys are shown.
 	switch {
+	case m.palette != nil:
+		return []ui.KeyHint{ui.H("↑/↓", "select"), ui.H("Enter", "run"), ui.H("Esc", "close")}
+	case m.err != nil && !m.showHelp && !m.showAbout:
+		return []ui.KeyHint{ui.H("r", "retry"), ui.H("Esc", "back"), ui.H("?", "help")}
+	case m.loading && !m.showHelp && !m.showAbout:
+		return []ui.KeyHint{ui.H("Esc", "back"), ui.H("q", "quit")}
 	case m.compactDetails:
 		return []ui.KeyHint{ui.H("d", "details"), ui.H("Esc", "back")}
 	case m.showBucketJSON:
@@ -3213,7 +3334,7 @@ func (m *Model) statusHints() []ui.KeyHint {
 		}
 	case stateBucketList:
 		hints := []ui.KeyHint{
-			ui.H("↑/↓", "navigate"),
+			ui.H("↑/↓", "navigate"), ui.H("^K", "commands"),
 			ui.H("Enter", "open bucket"),
 			ui.H("d", "details"),
 			ui.H("o", "console"),
@@ -3224,7 +3345,7 @@ func (m *Model) statusHints() []ui.KeyHint {
 		return append(hints, ui.H("r", "refresh"), ui.H("S", "theme"), ui.H("~", "debug"), ui.H("i", "about"), ui.H("q", "quit"), ui.H("?", "help"))
 	case stateObjectList:
 		hints := []ui.KeyHint{
-			ui.H("↑/↓", "navigate"),
+			ui.H("↑/↓", "navigate"), ui.H("^K", "commands"),
 			ui.H("Enter", "open"),
 			ui.H("p", "preview"),
 			ui.H("d", "details"),
@@ -3283,18 +3404,21 @@ func (m *Model) bucketListView() string {
 	if len(m.bucketTable.Rows()) == 0 {
 		// Listing still in flight (or no buckets at all): show a spinner or an
 		// empty-state line instead of a bare table grid.
-		body := ui.MutedStyle().Render("No buckets found")
+		body := ui.MutedStyle().Render("No buckets found · r refresh")
+		if m.inBucketSearch {
+			body = ui.MutedStyle().Render("No matching buckets · edit filter or Esc to clear")
+		}
 		if m.loading {
-			body = m.loadingLine("Loading buckets…")
+			body = m.placeholder("Listing buckets…")
 		}
 		tableSection = ui.TablePanelStyle(m.focus == focusBuckets).Render(body)
 	}
 
-	if m.shortScreen() {
+	if m.shortScreen() || len(m.bucketTable.Rows()) == 0 {
 		return tableSection
 	}
 	const detailsHeight = s3DetailsHeight
-	detailsWidth := max(20, m.width-4)
+	detailsWidth := max(20, m.width-6)
 
 	title := "BUCKET DETAILS"
 	metaText := ui.MutedStyle().Render("Select a bucket to view details.")
@@ -3387,8 +3511,14 @@ func (m *Model) objectListView() string {
 	sizeStr := formatSize(m.totalSize)
 
 	headerRight := ui.MutedStyle().Render(
-		fmt.Sprintf("Objects: %d   Size: %s", m.objCount, sizeStr))
+		fmt.Sprintf("%d files · %s", m.objCount, sizeStr))
 
+	if m.objectsNextToken != nil {
+		headerRight = ui.MutedStyle().Render(fmt.Sprintf("%d files loaded · %s", m.objCount, sizeStr))
+	}
+	if m.loading && !m.appending && !m.refreshing {
+		headerRight = ""
+	}
 	// Breadcrumb of the current location: bucket plus prefix components,
 	// left-truncated so the trailing components stay visible.
 	crumbW := max(16, m.tableViewWidth()-lipgloss.Width(headerRight)-7)
@@ -3398,24 +3528,29 @@ func (m *Model) objectListView() string {
 		headerRight,
 	)
 
-	prefixSection := lipgloss.JoinHorizontal(lipgloss.Center,
-		lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent())).Bold(true).Render("Prefix: "),
-		m.prefixInput.View(),
-	)
-	if line := m.modSinceLine(); line != "" {
-		prefixSection = lipgloss.JoinVertical(lipgloss.Left, prefixSection, line)
+	if m.isStarred() {
+		bucketHeader = ui.BadgeStyle().Render("★") + bucketHeader
 	}
-
+	if m.focus == focusPrefixInput {
+		bucketHeader = ui.BoldStyle().Render("Path  ") + m.prefixInput.View()
+	}
+	if line := m.modSinceLine(); line != "" {
+		bucketHeader += "\n" + ansi.Truncate(line, max(10, m.width-4), "…")
+	}
 	tableSection := tablePanel(&m.objectTable, m.focus == focusObjects, ui.Icon("folder")+"Objects")
 	if len(m.objectMaps) == 0 {
 		// Initial fetch in flight or a genuinely empty listing: show a spinner
 		// or an empty-state line instead of a bare table grid.
-		body := ui.MutedStyle().Render("No objects under this prefix")
+		body := ui.MutedStyle().Render("Empty prefix · / edit path · Esc go back")
+		if !m.modSince.IsZero() {
+			body = ui.MutedStyle().Render("No matching files loaded · M edit filter")
+		}
 		if m.loading {
-			body = m.loadingLine("Loading objects…")
+			body = m.placeholder("Listing objects…")
 		}
 		tableSection = ui.TablePanelStyle(m.focus == focusObjects).Render(body)
-	} else if m.objectsNextToken != nil {
+	}
+	if m.objectsNextToken != nil {
 		note := "More objects available · press L"
 		if !m.modSince.IsZero() {
 			// The filter only sees what has been listed, and S3 lists by key
@@ -3430,22 +3565,23 @@ func (m *Model) objectListView() string {
 		)
 	}
 
-	listing := lipgloss.JoinVertical(lipgloss.Left, bucketHeader, "", prefixSection, "", tableSection)
-	if m.shortScreen() && !m.compactDetails {
+	listing := lipgloss.JoinVertical(lipgloss.Left, bucketHeader, "", tableSection)
+	if len(m.objectMaps) == 0 || (m.shortScreen() && !m.compactDetails) {
 		return listing
 	}
 
 	const detailsHeight = s3DetailsHeight
-	boxWidth := max(20, m.width/2-4)
+	boxWidth := m.detailWidth()
 
 	detailsContent := ui.MutedStyle().Render("Select an object to view details.")
+	metaTitle := "TAGS & METADATA"
 	metaText := ""
 	idx := m.objectTable.Cursor()
 	if idx >= 0 && idx < len(m.objectMaps) {
 		r := m.objectMaps[idx]
 		name := r["name"]
 		size := r["size"]
-		date := r["last_modified"]
+		date := r["last_modified"] + relativeAge(r["last_modified_iso"], time.Now())
 		class := r["storage_class"]
 		etag := r["etag"]
 
@@ -3455,7 +3591,8 @@ func (m *Model) objectListView() string {
 			m.prefix, name, size, date, class, etag)
 
 		if isDir {
-			metaText = "Status: N/A"
+			detailsContent = "Folder  " + m.prefix + name + "\n\nEnter  Open folder    Esc  Parent"
+			metaText = "Select a file to inspect its tags and metadata."
 		} else {
 			if m.detailsLoading {
 				metaText = m.loadingLine("Loading object metadata…")
@@ -3465,118 +3602,29 @@ func (m *Model) objectListView() string {
 			} else if m.selectedDetails == nil {
 				metaText = ui.MutedStyle().Render("Press d to load metadata (content-type, encryption, tags, ACL…)")
 			} else {
-				// Build tags string
-				tagStr := ""
-				if len(m.selectedDetails.Tags) > 0 {
-					for k, v := range m.selectedDetails.Tags {
-						tagStr += fmt.Sprintf("[%s: %s] ", k, v)
-					}
-				} else {
-					tagStr = "None"
-				}
-
-				// Build meta string
-				customMetaStr := ""
-				if len(m.selectedDetails.Metadata) > 0 {
-					for k, v := range m.selectedDetails.Metadata {
-						customMetaStr += fmt.Sprintf("x-amz-meta-%s: %s\n", k, v)
-					}
-				} else {
-					customMetaStr = "None"
-				}
-
-				cType := m.selectedDetails.ContentType
-				if cType == "" {
-					cType = "unknown"
-				}
-
-				encoding := m.selectedDetails.ContentEncoding
-				if encoding == "" {
-					encoding = "—"
-				}
-				disposition := m.selectedDetails.ContentDisposition
-				if disposition == "" {
-					disposition = "—"
-				}
-				cacheCtrl := m.selectedDetails.CacheControl
-				if cacheCtrl == "" {
-					cacheCtrl = "—"
-				}
-				kmsKey := m.selectedDetails.KMSKeyID
-				if kmsKey == "" {
-					kmsKey = "—"
-				} else if len(kmsKey) > 20 {
-					kmsKey = kmsKey[:20] + "…"
-				}
-				sc := m.selectedDetails.StorageClass
-				if sc == "" {
-					sc = "STANDARD"
-				}
-				restore := m.selectedDetails.RestoreStatus
-				if restore == "" {
-					restore = "—"
-				}
-				aclStr := m.selectedDetails.ACLGrants
-				if aclStr == "" {
-					aclStr = "—"
-				}
-				ret := m.selectedDetails.Retention
-				if ret == "" {
-					ret = "—"
-				}
-				lh := m.selectedDetails.LegalHold
-				if lh == "" {
-					lh = "—"
-				}
-
-				metaText = lipgloss.JoinHorizontal(lipgloss.Top,
-					lipgloss.JoinVertical(lipgloss.Left,
-						fmt.Sprintf("Content-Type:    %s", cType),
-						fmt.Sprintf("SSE:             %s", m.selectedDetails.SSE),
-						fmt.Sprintf("Version:         %s", m.selectedDetails.VersionID),
-						fmt.Sprintf("Storage Class:   %s", sc),
-						fmt.Sprintf("Encoding:        %s", encoding),
-						fmt.Sprintf("Cache-Control:   %s", cacheCtrl),
-					),
-					"    ",
-					lipgloss.JoinVertical(lipgloss.Left,
-						fmt.Sprintf("Disposition:   %s", disposition),
-						fmt.Sprintf("KMS Key:       %s", kmsKey),
-						fmt.Sprintf("Restore:       %s", restore),
-						fmt.Sprintf("ACL:           %s", aclStr),
-						fmt.Sprintf("Retention:     %s", ret),
-						fmt.Sprintf("Legal Hold:    %s", lh),
-					),
-					"    ",
-					lipgloss.JoinVertical(lipgloss.Left,
-						fmt.Sprintf("Tags: %s", tagStr),
-						"Metadata:",
-						customMetaStr,
-					),
-				)
-				// Flag any secondary field that failed to load so its "—"/"None"
-				// isn't read as fact (§6a).
-				if le := m.selectedDetails.LoadError; le != "" {
-					metaText += "\n" + ui.ErrorStyle().Render("⚠ could not read: "+le+" (press d to retry)")
-				}
+				metaTitle, metaText = m.metadataPage(boxWidth - 2)
 			}
 		}
 	}
 
 	detailsBox := ui.FixedPanelStyle(boxWidth, detailsHeight).
 		Render(lipgloss.JoinVertical(lipgloss.Left,
-			ui.PanelTitleStyle().Render("OBJECT DETAILS"),
+			ui.PanelTitleStyle().Render(m.selectionTitle()),
 			"",
 			detailsContent,
 		))
 
 	metadataBox := ui.FixedPanelStyle(boxWidth, detailsHeight).
 		Render(lipgloss.JoinVertical(lipgloss.Left,
-			ui.PanelTitleStyle().Render("TAGS & METADATA"),
+			ui.PanelTitleStyle().Render(metaTitle),
 			"",
 			metaText,
 		))
 
+	if m.wide() {
+		inspector := lipgloss.JoinVertical(lipgloss.Left, detailsBox, metadataBox)
+		return lipgloss.JoinVertical(lipgloss.Left, bucketHeader, "", lipgloss.JoinHorizontal(lipgloss.Top, tableSection, "  ", inspector))
+	}
 	detailsPanel := lipgloss.JoinHorizontal(lipgloss.Top, detailsBox, "  ", metadataBox)
 
 	if m.compactDetails {
@@ -3704,11 +3752,11 @@ func (m *Model) bucketDetailView() string {
 func (m *Model) copyMenuView() string {
 	width := min(80, max(40, m.width-12))
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		ui.BoldStyle().Render("Copied to clipboard!"),
+		ui.BoldStyle().Render("Clipboard unavailable · select text to copy"),
 		"",
 		m.copyContent,
 		"",
-		ui.MutedStyle().Render("[y] Copy URI  [Esc] Close"),
+		ui.MutedStyle().Render("[Esc] Close"),
 	)
 	return ui.ModalStyle(width, 8).Render(content)
 }
@@ -3780,6 +3828,9 @@ const s3AboutText = "This is the dedicated S3 browser. The first screen lists yo
 func (m *Model) helpView() string {
 	sections := []string{
 		"Navigation",
+		"  Ctrl+K             Search commands and recent folders",
+		"  Ctrl+L             Cycle layouts",
+		"  *                  Toggle favourite folder (current session)",
 		"  ↑/↓, PgUp/PgDn     Move selection",
 		"  </>                Scroll table columns (when more columns than fit)",
 		"  Enter              Open bucket, prefix, or object preview",
