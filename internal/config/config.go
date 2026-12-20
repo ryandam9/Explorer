@@ -256,6 +256,9 @@ type OutputConfig struct {
 
 // UIConfig holds all UI/theme configuration.
 type UIConfig struct {
+	ReducedMotion bool   `mapstructure:"reducedMotion"`
+	S3Layout      string `mapstructure:"s3Layout"`
+	DisableToasts bool   `mapstructure:"disableToasts"`
 	// Theme is the name of the active theme.
 	Theme string `mapstructure:"theme"`
 	// Themes holds per-theme color role overrides. The outer map key is the

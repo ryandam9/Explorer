@@ -28,6 +28,10 @@ type Model struct {
 	// (e.g. with bubblezone) so rows can be selected by clicking.
 	MarkRow func(index int, rendered string) string
 
+	// FormatCell optionally styles or aligns the clipped value without changing
+	// the underlying data. The result must fit the supplied width.
+	FormatCell func(row, col, width int, value string) string
+
 	cols   []Column
 	rows   []Row
 	cursor int
@@ -970,6 +974,15 @@ func (m *Model) EnsureCursorVisible() {
 	}
 }
 
+// CursorLine records the on-screen line of the selected row, excluding headers.
+func (m Model) CursorLine() int { return max(0, m.cursor-m.start-m.viewport.YOffset()) }
+
+// RestoreCursorLine restores the selection line when the available rows allow it.
+func (m *Model) RestoreCursorLine(line int) {
+	m.viewport.SetYOffset(max(0, m.cursor-m.start-line))
+	m.EnsureCursorVisible()
+}
+
 // Height returns the viewport height of the table.
 func (m Model) Height() int {
 	return m.viewport.Height()
@@ -1133,7 +1146,11 @@ func (m *Model) renderRow(r int, vis []int) string {
 		if i < len(m.rows[r]) {
 			value = m.rows[r][i]
 		}
-		truncated := m.colStyle(i).Render(runewidth.Truncate(value, m.cols[i].Width, "…"))
+		value = runewidth.Truncate(value, m.cols[i].Width, "…")
+		if m.FormatCell != nil {
+			value = m.FormatCell(r, i, m.cols[i].Width, value)
+		}
+		truncated := m.colStyle(i).Render(value)
 
 		var renderedCell string
 		switch {

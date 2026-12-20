@@ -86,4 +86,8 @@ func (m *Model) filterBucketRows() {
 		}
 	}
 	m.bucketTable.SetRows(seqRows(filtered))
+	if len(filtered) > 0 {
+		m.bucketTable.SetCursor(0)
+		m.syncListSelection()
+	}
 }
