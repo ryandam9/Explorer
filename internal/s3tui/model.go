@@ -1742,9 +1742,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// modified-since filter or the "more objects" note can each change how
 	// many rows they may use.
 	m.layoutTables()
-	if m.state == stateObjectList {
+	switch m.state {
+	case stateObjectList:
 		m.objectTable.EnsureCursorVisible()
-	} else if m.state == stateBucketList {
+	case stateBucketList:
 		m.bucketTable.EnsureCursorVisible()
 	}
 	return model, cmd
