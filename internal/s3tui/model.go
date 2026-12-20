@@ -244,6 +244,7 @@ type Model struct {
 
 	lastSelectedKey       string
 	selectedDetails       *ObjectDetails
+	compactDetails        bool                      // show object details on demand in short terminals
 	objectDetailsCache    map[string]*ObjectDetails // on-demand object metadata, by key
 	selectedBucketDetails *BucketDetails
 	// objectsNextToken is set when the current listing was cut off by the
@@ -1734,10 +1735,18 @@ func (m *Model) activeTableForFind() *table.Model {
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	model, cmd := m.update(msg)
+	if !m.shortScreen() || m.state != stateObjectList {
+		m.compactDetails = false
+	}
 	// Refit the tables to the screen after every message: a resize, the
 	// modified-since filter or the "more objects" note can each change how
 	// many rows they may use.
 	m.layoutTables()
+	if m.state == stateObjectList {
+		m.objectTable.EnsureCursorVisible()
+	} else if m.state == stateBucketList {
+		m.bucketTable.EnsureCursorVisible()
+	}
 	return model, cmd
 }
 
@@ -1826,6 +1835,17 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		// Handle modals / overlays first
+		if m.compactDetails {
+			switch msg.String() {
+			case "esc", "enter", "q":
+				m.compactDetails = false
+				return m, nil
+			case "d", "ctrl+c":
+				// Allow metadata retries and the global interrupt.
+			default:
+				return m, nil
+			}
+		}
 		if m.confirmingDelete {
 			switch msg.String() {
 			case "esc":
@@ -2337,6 +2357,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, tea.Batch(cmds...)
 				}
 			} else if m.state == stateObjectList && m.focus == focusObjects {
+				m.compactDetails = m.shortScreen() && len(m.objectMaps) > 0
 				// On-demand object metadata: fetch the selected file's extended
 				// details (content-type, encryption, tags, ACL…) only when asked.
 				// Gate on the cache for the *current* key (not m.selectedDetails,
@@ -3026,6 +3047,9 @@ func (m *Model) bodyHeight() int {
 	return m.height - topMargin - lipgloss.Height(m.headerView()) - rail - blank - gap - status
 }
 
+// Reserve room for the list before allocating twelve rows to details.
+func (m *Model) shortScreen() bool { return m.height > 0 && m.height < 30 }
+
 // layoutTables sizes the bucket and object tables so their screens fill the
 // terminal exactly, with the status bar on the last row. It re-measures the
 // optional lines (the modified-since filter, the "more objects" note) so
@@ -3038,6 +3062,9 @@ func (m *Model) layoutTables() {
 	avail := m.bodyHeight()
 	const panelBorder = 2 // a table panel's top and bottom border rows
 	detailsPanel := s3DetailsHeight + panelBorder
+	if m.shortScreen() {
+		detailsPanel = 0
+	}
 
 	// Bucket list: the table panel, then the details panel.
 	if h := max(3, avail-panelBorder-detailsPanel); h != m.bucketTableH {
@@ -3048,7 +3075,10 @@ func (m *Model) layoutTables() {
 	// Object list: breadcrumb, blank, prefix line (plus the modified-since
 	// line when set), blank, the table panel (plus the "more objects" note),
 	// blank, then the two details panels side by side.
-	chrome := 1 + 1 + 1 + 1 + panelBorder + 1 + detailsPanel
+	chrome := 1 + 1 + 1 + 1 + panelBorder
+	if detailsPanel > 0 {
+		chrome += 1 + detailsPanel
+	}
 	if m.modSinceLine() != "" {
 		chrome++
 	}
@@ -3146,6 +3176,8 @@ func (m *Model) renderStatusBar() string {
 func (m *Model) statusHints() []ui.KeyHint {
 	// Overlays and inputs capture the keyboard, so only their keys are shown.
 	switch {
+	case m.compactDetails:
+		return []ui.KeyHint{ui.H("d", "details"), ui.H("Esc", "back")}
 	case m.showBucketJSON:
 		return []ui.KeyHint{ui.H("↑/↓", "scroll"), ui.H("PgUp/PgDn", "page"), ui.H("y", "copy"), ui.H("Esc", "back")}
 	case m.confirmingDelete:
@@ -3257,6 +3289,9 @@ func (m *Model) bucketListView() string {
 		tableSection = ui.TablePanelStyle(m.focus == focusBuckets).Render(body)
 	}
 
+	if m.shortScreen() {
+		return tableSection
+	}
 	const detailsHeight = s3DetailsHeight
 	detailsWidth := max(20, m.width-4)
 
@@ -3394,7 +3429,11 @@ func (m *Model) objectListView() string {
 		)
 	}
 
-	// Details Panel — always render two fixed-size boxes so nothing below shifts.
+	listing := lipgloss.JoinVertical(lipgloss.Left, bucketHeader, "", prefixSection, "", tableSection)
+	if m.shortScreen() && !m.compactDetails {
+		return listing
+	}
+
 	const detailsHeight = s3DetailsHeight
 	boxWidth := max(20, m.width/2-4)
 
@@ -3539,15 +3578,10 @@ func (m *Model) objectListView() string {
 
 	detailsPanel := lipgloss.JoinHorizontal(lipgloss.Top, detailsBox, "  ", metadataBox)
 
-	return lipgloss.JoinVertical(lipgloss.Left,
-		bucketHeader,
-		"",
-		prefixSection,
-		"",
-		tableSection,
-		"",
-		detailsPanel,
-	)
+	if m.compactDetails {
+		return lipgloss.JoinVertical(lipgloss.Left, bucketHeader, "", detailsPanel)
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, listing, "", detailsPanel)
 }
 
 // bucketDetailView renders the full-screen bucket detail view (viewString

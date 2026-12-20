@@ -961,6 +961,15 @@ func (m *Model) SetHeight(h int) {
 	m.UpdateViewport()
 }
 
+// EnsureCursorVisible scrolls just enough to reveal the selected row after
+// a resize or a direct cursor jump.
+func (m *Model) EnsureCursorVisible() {
+	row, h := m.cursor-m.start, m.viewport.Height()
+	if h > 0 && row >= 0 && m.cursor < len(m.rows) {
+		m.viewport.SetYOffset(clamp(m.viewport.YOffset(), max(0, row-h+1), row))
+	}
+}
+
 // Height returns the viewport height of the table.
 func (m Model) Height() int {
 	return m.viewport.Height()

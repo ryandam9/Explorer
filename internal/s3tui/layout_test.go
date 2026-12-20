@@ -67,3 +67,27 @@ func TestStatusBarPinnedToBottomRow(t *testing.T) {
 		}
 	}
 }
+
+func TestShortScreenObjectList(t *testing.T) {
+	m := layoutModel(80, 24)
+	m.state, m.focus = stateObjectList, focusObjects
+	m.objectTable.SetCursor(12)
+	m.syncSelectionDetails()
+	m.Update(nil)
+	view := func() string { return ansi.Strip(m.viewString()) }
+	if got := view(); strings.Count(got, "key-") < 8 || !strings.Contains(got, "key-12") || strings.Contains(got, "OBJECT DETAILS") {
+		t.Fatal(got)
+	}
+	m.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	if got := view(); !strings.Contains(got, "OBJECT DETAILS") || !strings.Contains(got, "key-12") || !strings.Contains(got, "back") {
+		t.Fatal(got)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.state != stateObjectList || m.compactDetails {
+		t.Fatal(view())
+	}
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	if got := view(); !strings.Contains(got, "OBJECT DETAILS") || m.objectTable.Cursor() != 12 {
+		t.Fatal(got)
+	}
+}
