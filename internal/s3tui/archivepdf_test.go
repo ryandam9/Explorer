@@ -44,7 +44,8 @@ func openZipMember(t *testing.T, data []byte, member string) *Model {
 		t.Fatalf("member %q not in archive", member)
 	}
 	m.archiveTable.SetCursor(idx)
-	m.openArchiveMember()
+	f, _ := m.selectedMember()
+	m.applyMember(readMember(m.memberID, m.archiveKey, m.archiveData, f, m.limits()))
 	return m
 }
 

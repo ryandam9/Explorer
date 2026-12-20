@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"log/slog"
 )
 
@@ -132,7 +133,7 @@ func zipOpenMember(data []byte, f *zip.File, maxOut int64) (out []byte, truncate
 		if err == nil {
 			return out, truncated, false, nil
 		}
-		oerr = err
+		return nil, false, false, fmt.Errorf("cannot decode %s: %w", f.Name, err)
 	}
 
 	slog.Warn("zip member unreadable via the central directory; locating it by scan",
@@ -141,6 +142,9 @@ func zipOpenMember(data []byte, f *zip.File, maxOut int64) (out []byte, truncate
 	if serr != nil {
 		return nil, false, false, fmt.Errorf("cannot read %s: %w (and it could not be located by scanning: %v)",
 			f.Name, oerr, serr)
+	}
+	if !truncated && (uint64(len(out)) != f.UncompressedSize64 || crc32.ChecksumIEEE(out) != f.CRC32) {
+		return nil, false, false, fmt.Errorf("recovered entry %s failed size or checksum verification", f.Name)
 	}
 	return out, truncated, true, nil
 }

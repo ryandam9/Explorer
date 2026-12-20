@@ -2,8 +2,11 @@ package s3tui
 
 import (
 	"fmt"
+	"path"
+	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/ryandam9/aws_explorer/internal/table"
 	"github.com/ryandam9/aws_explorer/internal/ui"
@@ -18,21 +21,38 @@ func (m *Model) applyArchiveLoaded(msg archiveLoadedMsg) {
 	}
 	m.archiveData = msg.data
 	m.archiveMembers = msg.members
+	m.archiveCount = len(m.fileMembers())
 	m.archiveTruncated = msg.truncated
 	m.buildArchiveTable()
 }
 
-// buildArchiveTable builds the member-list table (regular files only; the dir
-// entries are kept for the count but aren't openable rows).
+func archiveLabel(s string) string { return strings.Join(strings.Fields(ansi.Strip(s)), " ") }
+
+// Keep display labels separate from the exact archive paths used for reading.
 func (m *Model) buildArchiveTable() {
-	cols := []table.Column{
-		{Title: "#", Width: 4},
-		{Title: "Member", Width: 30},
-		{Title: "Size", Width: 12},
-	}
-	rows := make([]table.Row, 0, len(m.fileMembers()))
-	for i, mem := range m.fileMembers() {
-		rows = append(rows, table.Row{fmt.Sprintf("%d", i+1), mem.Name, formatSize(mem.Size)})
+	m.archiveRows = m.visibleMembers()
+	cols := []table.Column{{Title: "#", Width: 4}, {Title: "Member", Width: max(24, m.tableViewWidth()-57)}, {Title: "Size", Width: 12}, {Title: "Packed", Width: 12}, {Title: "Saved", Width: 7}, {Title: "Codec", Width: 10}}
+	rows := make([]table.Row, 0, len(m.archiveRows))
+	for i, mem := range m.archiveRows {
+		name := mem.Name
+		if m.tree && m.archiveQuery.Value() == "" {
+			name = strings.TrimPrefix(name, m.folder)
+		}
+		name = archiveLabel(name)
+		size, packed, ratio, method := formatSize(mem.Size), "—", "—", mem.Method
+		if mem.Dir {
+			name = "▸ " + name
+			size = "Folder"
+		} else if method != "" {
+			packed = formatSize(int64(min(mem.Packed, 1<<63-1)))
+			if mem.Size > 0 {
+				ratio = fmt.Sprintf("%.0f%%", 100-100*float64(mem.Packed)/float64(mem.Size))
+			}
+			if mem.Encrypted {
+				method = "Encrypted"
+			}
+		}
+		rows = append(rows, table.Row{fmt.Sprint(i + 1), name, size, packed, ratio, method})
 	}
 	m.archiveTable = table.New(
 		table.WithColumns(cols),
@@ -59,87 +79,18 @@ func (m *Model) layoutArchiveTable() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
+	cols := m.archiveTable.Columns()
+	if len(cols) > 1 && cols[1].Width != max(24, m.tableViewWidth()-57) {
+		cols[1].Width = max(24, m.tableViewWidth()-57)
+		m.archiveTable.SetColumns(cols)
+	}
 	m.archiveTable.SetWidth(m.tableViewWidth())
 	h := m.height - 9
 	if h < 3 {
 		h = 3
 	}
 	m.archiveTable.SetHeight(h)
-}
-
-// openArchiveMember extracts the selected member from the in-memory archive and
-// shows it as a CSV table or text, remembering to return to the archive list.
-func (m *Model) openArchiveMember() {
-	files := m.fileMembers()
-	idx := m.archiveTable.Cursor()
-	if idx < 0 || idx >= len(files) {
-		return
-	}
-	name := files[idx].Name
-	content, truncated, repaired, err := archiveMemberContent(m.archiveKey, m.archiveData, name, memberPreviewCap)
-	m.previewRepaired = repaired
-
-	m.previewKey = m.archiveKey + " › " + name
-	m.previewFromArchive = true
-	m.previewLoading = false
-	m.showArchive = false
-
-	if err != nil {
-		m.previewErr = err
-		m.showPreview = true
-		m.showCSV = false
-		m.initPreviewViewport("", err)
-		return
-	}
-	m.previewErr = nil
-
-	// A PDF member gets the same text extraction a top-level .pdf object
-	// does. Without this it trips the NUL-byte check in decompressedPreview
-	// and reports as unreadable binary — the whole point of the PDF preview
-	// is that its text *is* readable.
-	if looksLikePDF(name) || looksLikePDFContent(content) {
-		m.showArchivePDF(content, truncated)
-		return
-	}
-
-	delimited := looksDelimited(name, string(content))
-	text := decompressedPreview(content, truncated, delimited)
-	m.previewContent = text
-	// decompressedPreview already bakes any truncation note into text, so don't
-	// let initPreviewViewport add a second one.
-	m.previewTruncated = false
-
-	if delimited && m.initCSV(text) {
-		m.showCSV = true
-		m.showPreview = false
-		return
-	}
-	m.showPreview = true
-	m.showCSV = false
-	m.initPreviewViewport(text, nil)
-}
-
-// showArchivePDF renders a PDF archive member as extracted text.
-//
-// A member cut off at memberPreviewCap cannot be parsed at all — a PDF is read
-// from the xref table at its end, so a prefix is unreadable rather than
-// partial — and that is reported as the size limit it is, not as a corrupt
-// file, which is what the parser would otherwise claim about a perfectly good
-// document.
-func (m *Model) showArchivePDF(content []byte, truncated bool) {
-	m.showPreview = true
-	m.showCSV = false
-	m.previewTruncated = false
-	m.previewContent = ""
-
-	text, err := pdfPreviewContent(content, truncated, errPDFMemberTooLarge)
-	if err != nil {
-		m.previewErr = err
-		m.initPreviewViewport("", err)
-		return
-	}
-	m.previewContent = text
-	m.initPreviewViewport(text, nil)
+	m.archiveTable.EnsureCursorVisible()
 }
 
 // archiveMemberContent extracts one member, reading the archive in whichever
@@ -157,6 +108,13 @@ func archiveMemberContent(archiveKey string, data []byte, name string, maxOut in
 // closeArchive leaves the archive browser, freeing the in-memory archive.
 func (m *Model) closeArchive() {
 	m.showArchive = false
+	m.archiveKey = ""
+	m.archiveErr = nil
+	m.archiveLoading = false
+	m.archiveRows = nil
+	m.pdfData = nil
+	m.parents = nil
+	m.archiveTable = table.Model{}
 	m.archiveData = nil
 	m.archiveMembers = nil
 }
@@ -165,11 +123,15 @@ func (m *Model) closeArchive() {
 // consumed.
 func (m *Model) handleArchiveKey(key string) bool {
 	switch key {
-	case "esc", "q":
-		m.closeArchive()
+	case "/":
+		m.searchingArchive = true
+		m.archiveQuery.Focus()
 		return true
-	case "enter", "p", "right", "l":
-		m.openArchiveMember()
+	case "t":
+		m.tree = !m.tree
+		m.folder = ""
+		m.archiveQuery.SetValue("")
+		m.buildArchiveTable()
 		return true
 	case "<", ",":
 		m.archiveTable.ScrollLeft()
@@ -186,29 +148,67 @@ func (m *Model) archiveView() string {
 	title := ui.PanelTitleStyle().Render("ARCHIVE: " + m.archiveKey)
 
 	if m.archiveLoading {
-		return lipgloss.JoinVertical(lipgloss.Left, title, "", m.loadingLine("Downloading and reading archive…"))
+		return lipgloss.JoinVertical(lipgloss.Left, title, "", m.loadingLine(m.archivePhase))
 	}
 	if m.archiveErr != nil {
 		return lipgloss.JoinVertical(lipgloss.Left, title, "",
 			ui.ErrorStyle().Render("Could not read archive: "+summarizeS3Error(m.archiveErr)))
 	}
 
-	files := m.fileMembers()
-	if len(files) == 0 {
-		return lipgloss.JoinVertical(lipgloss.Left, title, "", ui.MutedStyle().Render("No files in this archive."))
+	info := m.archiveInfoLine()
+	if m.tree {
+		info += "   Tree /" + archiveLabel(m.folder)
 	}
-
-	info := ui.MutedStyle().Render(m.archiveInfoLine())
+	if m.archiveQuery.Value() != "" {
+		info += "   Filter " + m.archiveQuery.Value()
+	}
+	if m.searchingArchive {
+		info = "Filter  " + m.archiveQuery.View()
+	}
 	panel := ui.TablePanel(&m.archiveTable, true, "Files")
-	hints := ui.MutedStyle().Render(
-		"[↑/↓] select   [Enter] open file   [←/→] columns   [Esc] close")
+	if len(m.archiveRows) == 0 {
+		panel = ui.MutedStyle().Render("No matching files · Esc clears filter or returns")
+	}
+	hints := "↑↓ select   Enter open   / filter   t tree   D save   </> columns   Esc back"
+	if m.searchingArchive {
+		hints = "Enter keep filter   Esc clear"
+	}
+	if m.memberBusy {
+		hints = m.loadingLine("Extracting and reading file…  Esc back")
+	}
+	if m.notice != "" {
+		hints = archiveLabel(m.notice)
+	}
+	active := ""
+	if f, ok := m.selectedMember(); ok {
+		active = ui.Icon("file") + archiveLabel(f.Name)
+		if f.Dir {
+			active = ui.Icon("folder") + archiveLabel(f.Name)
+		}
+	}
+	w := max(10, m.width-4)
+	return lipgloss.JoinVertical(lipgloss.Left, ansi.Truncate(title, w, "…"), ansi.Truncate(ui.MutedStyle().Render(info), w, "…"), panel, ansi.Truncate(active, w, "…"), ansi.Truncate(ui.BoldStyle().Render(hints), w, "…"))
+}
 
-	parts := []string{title, info, panel, hints}
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+func (m *Model) memberRail(height int) string {
+	idx := m.archiveTable.Cursor()
+	start := max(0, idx-height/2)
+	lines := []string{ui.PanelTitleStyle().Render("FILES")}
+	for i := start; i < len(m.archiveRows) && len(lines) < height; i++ {
+		f := m.archiveRows[i]
+		label := ansi.Truncate(archiveLabel(path.Base(f.Name)), 23, "…")
+		if i == idx {
+			label = ui.BadgeStyle().Render("› " + label)
+		} else {
+			label = "  " + label
+		}
+		lines = append(lines, label)
+	}
+	return lipgloss.NewStyle().Width(28).Render(strings.Join(lines, "\n"))
 }
 
 func (m *Model) archiveInfoLine() string {
-	files := len(m.fileMembers())
+	files := m.archiveCount
 	dirs := len(m.archiveMembers) - files
 	line := fmt.Sprintf("%d file(s)", files)
 	if dirs > 0 {

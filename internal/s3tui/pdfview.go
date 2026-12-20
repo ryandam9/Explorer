@@ -12,19 +12,8 @@ import (
 	"github.com/ledongthuc/pdf"
 )
 
-// PDF preview.
-//
-// What this does and does not do, since the difference matters: a PDF is laid
-// out for a page, not a terminal, so there is no honest way to *show* one in a
-// text UI. Rendering a page as an image would need a rasterizer — MuPDF or
-// Poppler, both cgo or an external binary — which would end the pure-Go cross
-// compile to six targets, Windows on ARM among them, for a preview.
-//
-// What is useful without any of that is the text: how many pages, what the
-// document says it is, and the words on each page, which is what you are
-// usually after when a PDF turns up in a bucket. It reads like any other text
-// preview — same viewport, same grep. To actually look at the document, press
-// D and open it in a reader.
+// Text extraction is pure Go. The optional page viewer in pdfvisual.go
+// runs Poppler only after the user requests a visual preview.
 
 // pdfTextCap bounds the extracted text. A long report would otherwise be
 // rebuilt in memory in full, and nobody reads a thousand pages in a preview
@@ -47,8 +36,8 @@ var errPDFTruncated = errors.New(
 // per-member extraction window that was hit, so the archive is what to
 // download.
 var errPDFMemberTooLarge = fmt.Errorf(
-	"PDF is larger than the %d MB per-file window — press Esc, then D to download the archive and open it in a reader",
-	memberPreviewCap>>20)
+	"PDF is larger than the %d MB per-file window — press D to save the file, or Esc twice then D for the archive",
+	pdfDefaultCap>>20)
 
 // looksLikePDF reports whether a key names a PDF.
 func looksLikePDF(key string) bool {
@@ -314,7 +303,15 @@ func pdfPreviewContent(data []byte, truncated bool, tooLarge error) (string, err
 // protected file — produces a note saying so rather than an empty pane, because
 // "no text" and "this tool could not read the text" are different answers and
 // the reader cannot tell them apart from a blank screen.
-func pdfText(data []byte) (string, error) {
+func pdfText(data []byte) (textOut string, readErr error) {
+	// A malformed stream can panic in the third-party parser. Leave the
+	// document available for visual preview or download in that case.
+	defer func() {
+		if recover() != nil {
+			textOut = ""
+			readErr = errors.New("PDF text extraction failed · try visual mode or save the document")
+		}
+	}()
 	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return "", fmt.Errorf("not a readable PDF: %w", err)

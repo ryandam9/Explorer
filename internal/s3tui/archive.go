@@ -162,8 +162,9 @@ func readCapped(r io.Reader, maxOut int64) (data []byte, truncated bool, err err
 	if int64(len(data)) == maxOut {
 		// Peek one more byte to see whether more content exists.
 		var one [1]byte
-		if n, _ := r.Read(one[:]); n > 0 {
-			data = append(data, one[0])
+		if n, peekErr := r.Read(one[:]); peekErr != nil && peekErr != io.EOF {
+			return data, false, peekErr
+		} else if n > 0 {
 			truncated = true
 		}
 	}
@@ -184,9 +185,13 @@ func isTruncationErrorTar(err error) bool {
 
 // archiveMember is one entry in a tar archive listing.
 type archiveMember struct {
-	Name string
-	Size int64
-	Dir  bool
+	Occurrence int
+	Packed     uint64
+	Method     string
+	Encrypted  bool
+	Name       string
+	Size       int64
+	Dir        bool
 }
 
 // tarMembers lists the regular files in a tar archive (raw tar bytes, already
@@ -195,6 +200,7 @@ type archiveMember struct {
 func tarMembers(data []byte) ([]archiveMember, error) {
 	tr := tar.NewReader(bytes.NewReader(data))
 	var members []archiveMember
+	seen := map[string]int{}
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -210,7 +216,8 @@ func tarMembers(data []byte) ([]archiveMember, error) {
 		case tar.TypeDir:
 			members = append(members, archiveMember{Name: hdr.Name, Dir: true})
 		case tar.TypeReg, tar.TypeRegA:
-			members = append(members, archiveMember{Name: hdr.Name, Size: hdr.Size})
+			members = append(members, archiveMember{Name: hdr.Name, Size: hdr.Size, Occurrence: seen[hdr.Name]})
+			seen[hdr.Name]++
 		}
 	}
 	return members, nil
@@ -229,16 +236,18 @@ func zipMembers(data []byte) ([]archiveMember, error) {
 		return nil, err
 	}
 	members := make([]archiveMember, 0, len(zr.File))
+	seen := map[string]int{}
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			members = append(members, archiveMember{Name: f.Name, Dir: true})
 			continue
 		}
 		members = append(members, archiveMember{
-			Name: f.Name,
+			Name: f.Name, Occurrence: seen[f.Name], Packed: f.CompressedSize64, Method: zipMethod(f.Method), Encrypted: f.Flags&1 != 0 || f.Method == 99,
 			//nolint:gosec // UncompressedSize64 is a size for display, bounded on read
-			Size: int64(f.UncompressedSize64),
+			Size: int64(min(f.UncompressedSize64, 1<<63-1)),
 		})
+		seen[f.Name]++
 	}
 	return members, nil
 }
@@ -252,6 +261,9 @@ func zipMembers(data []byte) ([]archiveMember, error) {
 // can say the archive is malformed rather than present recovered content as
 // ordinary content.
 func zipMemberContent(data []byte, name string, maxOut int64) (out []byte, truncated, repaired bool, err error) {
+	return zipOccurrence(data, name, 0, maxOut)
+}
+func zipOccurrence(data []byte, name string, occurrence int, maxOut int64) (out []byte, truncated, repaired bool, err error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, false, false, err
@@ -259,6 +271,13 @@ func zipMemberContent(data []byte, name string, maxOut int64) (out []byte, trunc
 	for _, f := range zr.File {
 		if f.Name != name || f.FileInfo().IsDir() {
 			continue
+		}
+		if occurrence > 0 {
+			occurrence--
+			continue
+		}
+		if err := registerCodecs(zr, f); err != nil {
+			return nil, false, false, err
 		}
 		return zipOpenMember(data, f, maxOut)
 	}
@@ -268,6 +287,9 @@ func zipMemberContent(data []byte, name string, maxOut int64) (out []byte, trunc
 // tarMemberContent extracts one member's content (up to maxOut bytes) from raw
 // tar bytes.
 func tarMemberContent(data []byte, name string, maxOut int64) (out []byte, truncated bool, err error) {
+	return tarOccurrence(data, name, 0, maxOut)
+}
+func tarOccurrence(data []byte, name string, occurrence int, maxOut int64) (out []byte, truncated bool, err error) {
 	tr := tar.NewReader(bytes.NewReader(data))
 	for {
 		hdr, err := tr.Next()
@@ -280,7 +302,11 @@ func tarMemberContent(data []byte, name string, maxOut int64) (out []byte, trunc
 			}
 			return nil, false, err
 		}
-		if hdr.Name == name {
+		if hdr.Name == name && (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA) {
+			if occurrence > 0 {
+				occurrence--
+				continue
+			}
 			return readCapped(tr, maxOut)
 		}
 	}

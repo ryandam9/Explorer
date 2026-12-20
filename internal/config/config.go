@@ -177,6 +177,9 @@ type S3DisplayConfig struct {
 }
 
 type AppConfig struct {
+	ArchiveMaxSize string `mapstructure:"archiveMaxSize"`
+	MemberMaxSize  string `mapstructure:"memberMaxSize"`
+	PDFMaxSize     string `mapstructure:"pdfMaxSize"`
 	DefaultOutput  string `mapstructure:"defaultOutput"`
 	DefaultMode    string `mapstructure:"defaultMode"`
 	TimeoutSeconds int    `mapstructure:"timeoutSeconds"`

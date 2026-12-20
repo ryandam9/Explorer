@@ -14,3 +14,7 @@ unreadable, not partial — so a half-written fixture tests the wrong path.
 advances are what let a gap be told from a word break, and a font without them
 exercises the other branch (see `TestPDFLayoutWithoutWidths`, which builds its
 glyphs in Go rather than from a file).
+
+`bzip.zip` and `lzma.zip` contain this directory's `sample.pdf` as
+`report.pdf`. Python's standard library `zipfile` produced them with
+`ZIP_BZIP2` and `ZIP_LZMA` respectively, independently of the Go decoders.

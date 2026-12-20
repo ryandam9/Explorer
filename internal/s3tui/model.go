@@ -121,6 +121,7 @@ type objectDetailsMsg struct {
 }
 
 type objectPreviewMsg struct {
+	pdf       []byte
 	key       string
 	content   string
 	truncated bool
@@ -140,6 +141,7 @@ type parquetPreviewMsg struct {
 // archiveLoadedMsg carries a fetched-and-listed tar archive (data is the raw,
 // already-decompressed tar bytes used to extract members on demand).
 type archiveLoadedMsg struct {
+	id        int
 	key       string
 	data      []byte
 	members   []archiveMember
@@ -187,6 +189,7 @@ type errMsg struct{ err error }
 // ---------------------------------------------------------------------------
 
 type Model struct {
+	browserState
 	interactions
 	client *S3Client
 	state  state
@@ -898,6 +901,10 @@ func (m *Model) fetchParquetPreview(key string) tea.Cmd {
 // overlay. Content is fetched asynchronously with a spinner.
 func (m *Model) openPreview(key string) tea.Cmd {
 	m.previewKey = key
+	m.previewContent = ""
+	m.visual.reset()
+	m.pdfData = nil
+	m.notice = ""
 	m.previewFromArchive = false
 	m.previewRepaired = false
 	m.showCSV = false
@@ -923,8 +930,14 @@ func (m *Model) openPreview(key string) tea.Cmd {
 		return m.fetchPDFPreview(key)
 	case looksLikeTar(key), looksLikeZip(key):
 		m.showArchive = true
+		m.resetArchiveFilter()
+		m.parents = nil
+		m.memberID++
+		m.memberBusy = false
 		m.archiveKey = key
 		m.archiveLoading = true
+		m.archiveRows = nil
+		m.archivePhase = "Downloading archive…"
 		m.archiveErr = nil
 		m.archiveData = nil
 		m.archiveMembers = nil
@@ -954,13 +967,18 @@ func (m *Model) routePreviewView(name string) {
 
 // fetchGzipPreview downloads and decompresses a plain .gz object for preview.
 func (m *Model) fetchGzipPreview(key string) tea.Cmd {
+	limit := m.limits().pdf
+	inputCap, outputCap := int64(gzCompressedCap), int64(gzDecompressedCap)
+	if looksLikePDF(innerName(key)) {
+		inputCap, outputCap = limit, limit
+	}
 	m.previewLoading = true
 	m.previewErr = nil
 	m.previewContent = ""
 	bucket := m.bucket
 	client := m.client
 	return func() tea.Msg {
-		data, _, err := client.GetObjectRange(bucket, key, gzCompressedCap)
+		data, partial, err := client.GetObjectRange(bucket, key, inputCap)
 		if err != nil {
 			return objectPreviewMsg{key: key, err: err}
 		}
@@ -969,7 +987,8 @@ func (m *Model) fetchGzipPreview(key string) tea.Cmd {
 			// rather than letting gunzip fail on the empty stream.
 			return objectPreviewMsg{key: key, content: ""}
 		}
-		out, truncated, err := gunzip(data, gzDecompressedCap)
+		out, truncated, err := gunzip(data, outputCap)
+		truncated = truncated || partial
 		if err != nil {
 			return objectPreviewMsg{key: key, err: err}
 		}
@@ -977,63 +996,72 @@ func (m *Model) fetchGzipPreview(key string) tea.Cmd {
 		// text rather than letting the NUL-byte check in decompressedPreview
 		// write it off as unreadable binary.
 		if looksLikePDF(innerName(key)) || looksLikePDFContent(out) {
-			text, perr := pdfPreviewContent(out, truncated, errPDFTruncated)
-			if perr != nil {
-				return objectPreviewMsg{key: key, err: perr}
-			}
-			return objectPreviewMsg{key: key, content: text}
+			return pdfMessage(key, out, truncated, limit)
 		}
 		return objectPreviewMsg{key: key, content: decompressedPreview(out, truncated, looksDelimited(innerName(key), string(out)))}
 	}
 }
 
-// fetchArchive downloads a tar archive (decompressing if gzipped) and lists its
-// members.
+type archiveBytes struct {
+	id        int
+	key       string
+	data      []byte
+	truncated bool
+	limit     int64
+	err       error
+}
+
 func (m *Model) fetchArchive(key string) tea.Cmd {
-	bucket := m.bucket
-	client := m.client
-	gzipped := isGzipCompressed(key)
-	isZip := looksLikeZip(key)
+	bucket, client, id, limit := m.bucket, m.client, m.memberID, m.limits().archive
 	return func() tea.Msg {
-		data, truncated, err := client.GetObjectRange(bucket, key, tarCompressedCap)
-		if err != nil {
-			return archiveLoadedMsg{key: key, err: err}
-		}
-		if len(data) == 0 {
-			// Zero-byte object: no archive to read. Report an empty member list
-			// instead of failing decompression/tar parsing on an empty stream.
-			return archiveLoadedMsg{key: key, members: nil, truncated: false}
-		}
-		if isZip {
-			// A zip is read from its central directory, which sits at the end
-			// of the file — so a prefix of a large zip is not a partial
-			// archive, it is an unreadable one. Say that, rather than letting
-			// the reader fail with "not a valid zip file" on a file that is
-			// perfectly valid and merely bigger than the preview window.
-			if truncated {
+		data, partial, err := client.GetObjectRange(bucket, key, limit)
+		return archiveBytes{id, key, data, partial, limit, err}
+	}
+}
+
+func (r archiveBytes) index() archiveLoadedMsg {
+	key, data, truncated, limit := r.key, r.data, r.truncated, r.limit
+	gzipped, isZip := isGzipCompressed(key), looksLikeZip(key)
+	if r.err != nil {
+		return archiveLoadedMsg{key: key, err: r.err}
+	}
+	if len(data) == 0 {
+		// Zero-byte object: no archive to read. Report an empty member list
+		// instead of failing decompression/tar parsing on an empty stream.
+		return archiveLoadedMsg{key: key, members: nil, truncated: false}
+	}
+	if isZip {
+		// A zip is read from its central directory, which sits at the end
+		// of the file — so a prefix of a large zip is not a partial
+		// archive, it is an unreadable one. Say that, rather than letting
+		// the reader fail with "not a valid zip file" on a file that is
+		// perfectly valid and merely bigger than the preview window.
+		if truncated {
+			if limit == tarCompressedCap {
 				return archiveLoadedMsg{key: key, err: errZipTooLarge}
 			}
-			members, merr := zipMembers(data)
-			if merr != nil {
-				return archiveLoadedMsg{key: key, err: merr}
-			}
-			return archiveLoadedMsg{key: key, data: data, members: members}
+			return archiveLoadedMsg{key: key, err: fmt.Errorf("ZIP exceeds %s · Esc then D downloads the archive", formatSize(limit))}
 		}
-		raw := data
-		if gzipped {
-			out, tr, gerr := gunzip(data, tarDecompressedCap)
-			if gerr != nil {
-				return archiveLoadedMsg{key: key, err: gerr}
-			}
-			raw = out
-			truncated = truncated || tr
-		}
-		members, merr := tarMembers(raw)
+		members, merr := zipMembers(data)
 		if merr != nil {
 			return archiveLoadedMsg{key: key, err: merr}
 		}
-		return archiveLoadedMsg{key: key, data: raw, members: members, truncated: truncated}
+		return archiveLoadedMsg{key: key, data: data, members: members}
 	}
+	raw := data
+	if gzipped {
+		out, tr, gerr := gunzip(data, tarDecompressedCap)
+		if gerr != nil {
+			return archiveLoadedMsg{key: key, err: gerr}
+		}
+		raw = out
+		truncated = truncated || tr
+	}
+	members, merr := tarMembers(raw)
+	if merr != nil {
+		return archiveLoadedMsg{key: key, err: merr}
+	}
+	return archiveLoadedMsg{key: key, data: raw, members: members, truncated: truncated}
 }
 
 // fetchPDFPreview downloads a PDF and extracts its text off the UI thread.
@@ -1043,21 +1071,18 @@ func (m *Model) fetchArchive(key string) tea.Cmd {
 // same shape of problem a zip has, and reported the same way instead of as a
 // parse error on a perfectly valid file.
 func (m *Model) fetchPDFPreview(key string) tea.Cmd {
+	limit := m.limits().pdf
 	bucket := m.bucket
 	client := m.client
 	return func() tea.Msg {
-		data, truncated, err := client.GetObjectRange(bucket, key, tarCompressedCap)
+		data, truncated, err := client.GetObjectRange(bucket, key, limit)
 		if err != nil {
 			return objectPreviewMsg{key: key, err: err}
 		}
 		if len(data) == 0 {
 			return objectPreviewMsg{key: key, content: "Empty object."}
 		}
-		text, perr := pdfPreviewContent(data, truncated, errPDFTruncated)
-		if perr != nil {
-			return objectPreviewMsg{key: key, err: perr}
-		}
-		return objectPreviewMsg{key: key, content: text}
+		return pdfMessage(key, data, truncated, limit)
 	}
 }
 
@@ -1126,6 +1151,9 @@ func formatPreviewText(content, key string) string {
 // the bordered panel never collides with the feather rail or the status bar.
 func (m *Model) previewPanelSize() (panelW, panelH int) {
 	panelW = max(40, m.width-6)
+	if m.previewFromArchive && m.width >= 125 {
+		panelW -= 28
+	}
 	// The panel renders panelH+2 rows tall. m.height-9 fills the screen down to
 	// the one blank row pinStatusBar keeps above the status bar, so no row of
 	// the frame goes unused.
@@ -1560,7 +1588,7 @@ func (m *Model) Init() tea.Cmd {
 }
 
 func (m *Model) isWaiting() bool {
-	return m.loading || m.detailsLoading || m.previewLoading
+	return m.loading || m.detailsLoading || m.previewLoading || m.archiveLoading || m.memberBusy || m.visual.busy
 }
 
 func (m *Model) startSpinner() tea.Cmd {
@@ -1777,6 +1805,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.objectTable.UpdateViewport()
 		}
 		return m, nil
+	case archiveBytes:
+		if !m.showArchive || v.id != m.memberID {
+			return m, nil
+		}
+		m.archivePhase = "Indexing " + formatSize(int64(len(v.data))) + "…"
+		return m, func() tea.Msg { r := v.index(); r.id = v.id; return r }
+	case memberResult:
+		m.applyMember(v)
+		return m, nil
+	case renderedPage:
+		m.applyPage(v)
+		return m, nil
+	case savedMember:
+		return m, m.saved(v)
+	case clearNotice:
+		if m.notice == string(v) {
+			m.notice = ""
+		}
+		return m, nil
 	case listingResult:
 		if v.generation != m.listingID {
 			return m, nil
@@ -1868,6 +1915,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleCommand(msg)
 		}
 	}
+	if m.showArchive && m.searchingArchive && !m.debug.Visible() {
+		switch msg.(type) {
+		case tea.PasteMsg, tea.KeyPressMsg:
+			return m, m.archiveInput(msg)
+		}
+	}
 	// Route all events to the shared settings panel while it is open.
 	if m.showSettings && settingsInput(msg) {
 		switch msg := msg.(type) {
@@ -1925,7 +1978,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.openCSVRecord() // re-wrap the record to the new width
 			}
 		}
-		if m.showArchive {
+		if m.showPreview && !m.previewLoading {
+			w, h := m.previewViewportSize()
+			m.previewViewport.SetWidth(w)
+			m.previewViewport.SetHeight(h)
+			m.rebuildPreviewLines()
+			m.clampPan()
+		}
+		if m.showArchive || m.previewFromArchive {
+			m.archiveQuery.SetWidth(max(12, min(60, m.width-20)))
 			m.layoutArchiveTable()
 		}
 
@@ -2068,6 +2129,23 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
+		// These two full-screen workspaces own their keys. A hidden help or
+		// settings overlay must never capture input behind them.
+		if m.showArchive || m.visual.active {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "q", "esc":
+				if m.visual.active {
+					m.visual.reset()
+				} else {
+					m.archiveBack()
+				}
+				return m, nil
+			case "?", "i", "S":
+				return m, nil
+			}
+		}
 		// Global keys — skipped while typing into an input so that bucket
 		// names / prefixes / jump queries containing these characters work as
 		// expected.
@@ -2104,6 +2182,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.showCSV {
+			if m.previewFromArchive && !m.csvRecordActive && m.csvPrompt == csvPromptNone && msg.String() == "D" {
+				return m, m.saveMember()
+			}
 			if msg.String() == "ctrl+c" {
 				return m, tea.Quit
 			}
@@ -2145,14 +2226,31 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.String() == "ctrl+c" {
 				return m, tea.Quit
 			}
+			if m.memberBusy || m.archiveLoading || m.archiveErr != nil {
+				return m, nil
+			}
+			switch msg.String() {
+			case "D":
+				return m, m.saveMember()
+			case "enter", "p", "right", "l":
+				return m, m.startMember()
+			}
 			if m.handleArchiveKey(msg.String()) {
 				return m, nil
 			}
 			m.archiveTable, _ = m.archiveTable.Update(msg)
+			m.archiveTable.EnsureCursorVisible()
 			return m, nil
 		}
 		if m.showPreview {
+			if handled, c := m.documentKey(msg.String()); handled {
+				return m, c
+			}
 			if msg.String() == "esc" {
+				m.pdfData = nil
+				m.visual.reset()
+				m.notice = ""
+
 				// A member opened from an archive returns to the member list.
 				if m.previewFromArchive {
 					m.previewFromArchive = false
@@ -2887,7 +2985,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case objectPreviewMsg:
-		if msg.key == m.previewKey {
+		if msg.key == m.previewKey && (m.showPreview || m.showCSV) {
+			m.pdfData = msg.pdf
 			m.previewLoading = false
 			m.previewErr = msg.err
 			m.previewContent = msg.content
@@ -2922,7 +3021,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case archiveLoadedMsg:
-		if msg.key == m.archiveKey {
+		if msg.key == m.archiveKey && m.showArchive && msg.id == m.memberID {
 			m.applyArchiveLoaded(msg)
 		}
 
@@ -3045,6 +3144,9 @@ func (m *Model) viewString() string {
 	if m.width == 0 {
 		return "Initializing…"
 	}
+	if m.visual.active && m.showPreview {
+		return m.debug.Overlay(m.visualView(), m.width, m.height)
+	}
 
 	// Bucket detail full-screen view (with the JSON viewer overlaid when open).
 	if m.state == stateBucketDetail {
@@ -3060,12 +3162,15 @@ func (m *Model) viewString() string {
 	// gets the whole window rather than a narrow overlay.
 	if m.showCSV {
 		out := ui.AppStyle().Render(m.csvView())
+		if m.previewFromArchive && m.notice != "" {
+			out = ui.Overlay(out, ansi.Truncate(m.notice, max(1, m.width-4), "…"), 2, 0)
+		}
 		return m.debug.Overlay(out, m.width, m.height)
 	}
 
 	// Full-screen archive member browser.
 	if m.showArchive {
-		out := ui.AppStyle().Render(m.archiveView())
+		out := ui.ClipToSize(ui.AppStyle().Render(m.archiveView()), m.width, m.height)
 		return m.debug.Overlay(out, m.width, m.height)
 	}
 
@@ -3103,7 +3208,11 @@ func (m *Model) viewString() string {
 		about := ui.AboutView("About — S3 Browser", s3AboutText, ui.AboutWidth(m.width))
 		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Center, about)
 	} else if m.showPreview {
-		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Center, m.previewView())
+		panel := m.previewView()
+		if m.previewFromArchive && m.width >= 125 {
+			panel = lipgloss.JoinHorizontal(lipgloss.Top, m.memberRail(max(5, m.height-9)), panel)
+		}
+		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Center, panel)
 	} else if m.copyMenuActive {
 		content = lipgloss.Place(m.width-4, max(8, m.height-8), lipgloss.Center, lipgloss.Center, m.copyMenuView())
 	} else if m.showPresigned {
@@ -3312,6 +3421,12 @@ func (m *Model) statusHints() []ui.KeyHint {
 		return []ui.KeyHint{ui.H("?/Esc", "close help")}
 	case m.showAbout:
 		return []ui.KeyHint{ui.H("i/Esc", "close about")}
+	case m.showPreview && (m.previewSearching || m.previewGrepActive):
+		return []ui.KeyHint{ui.H("Enter", "apply"), ui.H("Esc", "cancel")}
+	case m.showPreview && len(m.pdfData) > 0:
+		return []ui.KeyHint{ui.H("v", "visual"), ui.H("o", "open PDF"), ui.H("D", "save"), ui.H("Esc", "back")}
+	case m.showPreview && m.previewFromArchive:
+		return []ui.KeyHint{ui.H("[ ]", "files"), ui.H("D", "save"), ui.H("Esc", "back")}
 	case m.showPreview:
 		return []ui.KeyHint{ui.H("↑/↓", "scroll"), ui.H("PgUp/PgDn", "page"), ui.H("Esc", "close")}
 	case m.finding:
@@ -3938,14 +4053,23 @@ func (m *Model) previewView() string {
 	}
 
 	width, height := m.previewPanelSize()
-	title := ui.PanelTitleStyle().Render("OBJECT PREVIEW: " + m.previewKey)
+	title := ui.PanelTitleStyle().Render(ansi.TruncateLeft("OBJECT PREVIEW: "+m.previewKey, max(0, ansi.StringWidth("OBJECT PREVIEW: "+m.previewKey)-width+9), "…"))
+	if m.notice != "" {
+		title = ui.InfoStyle().Render(ansi.Truncate(m.notice, width-6, "…"))
+	}
 	hint := previewHintText
+	if len(m.pdfData) > 0 {
+		hint = "v visual   o open local PDF   / search   & filter   D save   Esc back"
+	}
+	if m.previewFromArchive {
+		hint = "[ ] files   " + hint
+	}
 	if m.enteringLayout {
 		hint = layoutPromptLine(m.layoutInput.View(), m.layoutErr)
 	} else if m.previewNotTabular {
 		hint += "   " + ui.ErrorStyle().Render("not delimited — staying in text")
 	} else if m.previewRepaired {
-		hint += "   " + ui.ErrorStyle().Render("archive index is wrong — member found by scanning")
+		hint = ui.ErrorStyle().Render("archive index is wrong — member found by scanning") + "   " + hint
 	}
 	// The viewport is sized around the plain hint's wrapped height. A longer
 	// variant (the layout prompt, the not-delimited note) is held to that many
