@@ -1582,9 +1582,9 @@ func (m *Model) deleteObjectCmd(key string) tea.Cmd {
 
 func (m *Model) Init() tea.Cmd {
 	if m.state == stateBucketList {
-		return tea.Batch(m.loadBuckets(), m.startSpinner())
+		return tea.Batch(m.loadBuckets(), m.startSpinner(), m.shimmer.Start(m.reduced()))
 	}
-	return tea.Batch(m.loadObjects(), m.startSpinner())
+	return tea.Batch(m.loadObjects(), m.startSpinner(), m.shimmer.Start(m.reduced()))
 }
 
 func (m *Model) isWaiting() bool {
@@ -1831,11 +1831,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		msg = v.result
 	case ui.MotionTick:
 		return m, m.motion.Advance(v)
+	case ui.ShimmerTick:
+		if !m.needsShimmer() {
+			m.shimmer.Stop()
+			return m, nil
+		}
+		return m, m.shimmer.Advance(v)
+	case ui.TableRevealTick:
+		return m, m.tableReveal.Advance(v)
 	case dismissToast:
 		if int(v) == m.toastID {
 			m.toast = ""
 		}
 		return m, nil
+	}
+	if _, isKey := msg.(tea.KeyPressMsg); isKey {
+		m.pendingRevealTag = ""
+		m.pendingRevealFrom = 0
+		if m.tableReveal.Active() {
+			m.tableReveal.Stop()
+		}
 	}
 	before, selected, oldState := m.here(), m.currentName(), m.state
 	line := m.objectTable.CursorLine()
@@ -1895,6 +1910,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case stateBucketList:
 		m.bucketTable.EnsureCursorVisible()
+	}
+	if revealCmd := m.flushTableReveal(); revealCmd != nil {
+		cmd = tea.Batch(cmd, revealCmd)
+	}
+	if m.needsShimmer() {
+		if shimmerCmd := m.shimmer.Start(m.reduced()); shimmerCmd != nil {
+			cmd = tea.Batch(cmd, shimmerCmd)
+		}
+	} else if m.shimmer.Active {
+		m.shimmer.Stop()
 	}
 	return model, cmd
 }
@@ -2875,6 +2900,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.syncListSelection()
+			if !m.refreshing {
+				m.queueTableReveal("buckets", 0)
+			}
 
 			if pending {
 				cmds = append(cmds, m.fetchBucketRegions())
@@ -2903,11 +2931,15 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.appended {
 			// "Load more": extend the current view, keep the selection.
+			prevRows := len(m.objectTable.Rows())
 			m.objCount += msg.count
 			m.totalSize += msg.size
 			m.objectMapsAll = append(m.objectMapsAll, msg.maps...)
 			m.applyObjectFilter()
 			m.restoreSelection(restore)
+			if len(m.objectTable.Rows()) > prevRows {
+				m.queueTableReveal("objects", prevRows)
+			}
 			break
 		}
 		if m.refreshing {
@@ -2918,6 +2950,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.objectMapsAll = msg.maps
 		m.applyObjectFilter()
 		m.restoreSelection(restore)
+		if !m.refreshing && len(m.objectTable.Rows()) > 0 {
+			m.queueTableReveal("objects", 0)
+		}
 
 		// A "/"-jump path without a trailing slash was loaded as a folder. An
 		// empty result means it wasn't one — retry it as a full object key:
@@ -3001,6 +3036,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch {
 			case m.showCSV && msg.err == nil && m.initCSV(msg.content):
 				// CSV parsed: the full-screen table is ready.
+				m.queueTableReveal("csv", 0)
 			case m.showCSV:
 				// A .csv that doesn't parse as a table — fall back to raw text.
 				m.showCSV = false
@@ -3017,6 +3053,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.previewErr = msg.err
 			if msg.err == nil {
 				m.initParquet(msg.header, msg.rows, msg.total)
+				m.queueTableReveal("csv", 0)
 			}
 		}
 
@@ -3506,27 +3543,21 @@ func colScrollHints(t *table.Model) []ui.KeyHint {
 	return nil
 }
 
-// tablePanel wraps a table in the shared themed panel: title in the top
-// border, the hidden-column marker and row position in the bottom border. The
-// marker used to be an extra line inside the panel, which made the panel one
-// line taller whenever columns scrolled off-screen.
-func tablePanel(t *table.Model, focused bool, title string) string {
-	return ui.TablePanel(t, focused, title)
-}
-
 func (m *Model) bucketListView() string {
-	tableSection := tablePanel(&m.bucketTable, m.focus == focusBuckets, ui.Icon("s3")+fmt.Sprintf("Buckets (%d)", len(m.bucketTable.Rows())))
+	tableTitle := ui.Icon("s3") + fmt.Sprintf("Buckets (%d)", len(m.bucketTable.Rows()))
+	tableSection := m.renderTablePanel("buckets", &m.bucketTable, m.focus == focusBuckets, tableTitle)
 	if len(m.bucketTable.Rows()) == 0 {
-		// Listing still in flight (or no buckets at all): show a spinner or an
-		// empty-state line instead of a bare table grid.
-		body := ui.MutedStyle().Render("No buckets found · r refresh")
-		if m.inBucketSearch {
-			body = ui.MutedStyle().Render("No matching buckets · edit filter or Esc to clear")
-		}
 		if m.loading {
-			body = m.placeholder("Listing buckets…")
+			panelW := min(max(8, m.width-4), m.tableViewWidth()+4)
+			bodyH := max(3, lipgloss.Height(m.bucketTable.View()))
+			tableSection = m.loadingTablePanel(ui.Icon("s3")+"Buckets", "Listing buckets…", panelW, bodyH, m.focus == focusBuckets, []int{3, 28, 14, 18})
+		} else {
+			body := ui.MutedStyle().Render("No buckets found · r refresh")
+			if m.inBucketSearch {
+				body = ui.MutedStyle().Render("No matching buckets · edit filter or Esc to clear")
+			}
+			tableSection = ui.TablePanelStyle(m.focus == focusBuckets).Render(body)
 		}
-		tableSection = ui.TablePanelStyle(m.focus == focusBuckets).Render(body)
 	}
 
 	if m.shortScreen() || len(m.bucketTable.Rows()) == 0 {
@@ -3652,18 +3683,19 @@ func (m *Model) objectListView() string {
 	if line := m.modSinceLine(); line != "" {
 		bucketHeader += "\n" + ansi.Truncate(line, max(10, m.width-4), "…")
 	}
-	tableSection := tablePanel(&m.objectTable, m.focus == focusObjects, ui.Icon("folder")+"Objects")
+	tableSection := m.renderTablePanel("objects", &m.objectTable, m.focus == focusObjects, ui.Icon("folder")+"Objects")
 	if len(m.objectMaps) == 0 {
-		// Initial fetch in flight or a genuinely empty listing: show a spinner
-		// or an empty-state line instead of a bare table grid.
-		body := ui.MutedStyle().Render("Empty prefix · / edit path · Esc go back")
-		if !m.modSince.IsZero() {
-			body = ui.MutedStyle().Render("No matching files loaded · M edit filter")
-		}
 		if m.loading {
-			body = m.placeholder("Listing objects…")
+			panelW := min(max(8, m.width-4), m.objectWidth()+4)
+			bodyH := max(3, lipgloss.Height(m.objectTable.View()))
+			tableSection = m.loadingTablePanel(ui.Icon("folder")+"Objects", "Listing objects…", panelW, bodyH, m.focus == focusObjects, []int{3, 28, 10, 18, 10})
+		} else {
+			body := ui.MutedStyle().Render("Empty prefix · / edit path · Esc go back")
+			if !m.modSince.IsZero() {
+				body = ui.MutedStyle().Render("No matching files loaded · M edit filter")
+			}
+			tableSection = ui.TablePanelStyle(m.focus == focusObjects).Render(body)
 		}
-		tableSection = ui.TablePanelStyle(m.focus == focusObjects).Render(body)
 	}
 	if m.objectsNextToken != nil {
 		note := "More objects available · press L"

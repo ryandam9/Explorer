@@ -1031,7 +1031,8 @@ func (m *Model) csvView() string {
 	title := ui.PanelTitleStyle().Render(label + m.previewKey)
 
 	if m.previewLoading {
-		return lipgloss.JoinVertical(lipgloss.Left, title, "", m.loadingLine(loading))
+		panel := m.loadingTablePanel("Rows", loading, max(8, m.width-4), max(3, m.height-9), true, nil)
+		return lipgloss.JoinVertical(lipgloss.Left, title, "", panel)
 	}
 	if m.csvRecordActive {
 		return m.csvRecordView()
@@ -1042,7 +1043,7 @@ func (m *Model) csvView() string {
 	}
 
 	info := ui.MutedStyle().Render(m.csvInfoLine())
-	panel := ui.TablePanel(&m.csvTable, true, "Rows")
+	panel := m.renderTablePanel("csv", &m.csvTable, true, "Rows")
 
 	parts := []string{title, info, panel, m.csvFooter()}
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)

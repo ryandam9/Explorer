@@ -24,6 +24,9 @@ func (m *Model) applyArchiveLoaded(msg archiveLoadedMsg) {
 	m.archiveCount = len(m.fileMembers())
 	m.archiveTruncated = msg.truncated
 	m.buildArchiveTable()
+	if len(m.archiveRows) > 0 {
+		m.queueTableReveal("archive", 0)
+	}
 }
 
 func archiveLabel(s string) string { return strings.Join(strings.Fields(ansi.Strip(s)), " ") }
@@ -132,6 +135,9 @@ func (m *Model) handleArchiveKey(key string) bool {
 		m.folder = ""
 		m.archiveQuery.SetValue("")
 		m.buildArchiveTable()
+		if len(m.archiveRows) > 0 {
+			m.queueTableReveal("archive", 0)
+		}
 		return true
 	case "<", ",":
 		m.archiveTable.ScrollLeft()
@@ -148,7 +154,8 @@ func (m *Model) archiveView() string {
 	title := ui.PanelTitleStyle().Render("ARCHIVE: " + m.archiveKey)
 
 	if m.archiveLoading {
-		return lipgloss.JoinVertical(lipgloss.Left, title, "", m.loadingLine(m.archivePhase))
+		panel := m.loadingTablePanel("Files", m.archivePhase, max(8, m.width-4), max(3, m.height-9), true, []int{3, 28, 10, 10, 6, 8})
+		return lipgloss.JoinVertical(lipgloss.Left, title, "", panel)
 	}
 	if m.archiveErr != nil {
 		return lipgloss.JoinVertical(lipgloss.Left, title, "",
@@ -165,7 +172,7 @@ func (m *Model) archiveView() string {
 	if m.searchingArchive {
 		info = "Filter  " + m.archiveQuery.View()
 	}
-	panel := ui.TablePanel(&m.archiveTable, true, "Files")
+	panel := m.renderTablePanel("archive", &m.archiveTable, true, "Files")
 	if len(m.archiveRows) == 0 {
 		panel = ui.MutedStyle().Render("No matching files · Esc clears filter or returns")
 	}

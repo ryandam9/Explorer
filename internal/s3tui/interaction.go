@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/ryandam9/aws_explorer/internal/table"
 	"github.com/ryandam9/aws_explorer/internal/ui"
 )
 
@@ -35,6 +36,10 @@ type interactions struct {
 	destinations                map[int]location
 	layout                      string
 	motion                      ui.Motion
+	shimmer                     ui.Shimmer
+	tableReveal                 ui.TableReveal
+	pendingRevealTag            string
+	pendingRevealFrom           int
 	toast                       string
 	toastID                     int
 	listingID                   int
@@ -48,6 +53,62 @@ type interactions struct {
 
 func (m *Model) reduced() bool  { return m.cfg != nil && m.cfg.UI.ReducedMotion }
 func (m *Model) here() location { return location{m.bucket, m.prefix, m.flatMode} }
+
+func (m *Model) needsShimmer() bool {
+	if m.loading && ((m.state == stateBucketList && len(m.bucketTable.Rows()) == 0) ||
+		(m.state == stateObjectList && len(m.objectMaps) == 0)) {
+		return true
+	}
+	return (m.showCSV && m.previewLoading) || (m.showArchive && m.archiveLoading)
+}
+
+func (m *Model) queueTableReveal(tag string, fromRow int) {
+	m.pendingRevealTag = tag
+	m.pendingRevealFrom = fromRow
+}
+
+func (m *Model) flushTableReveal() tea.Cmd {
+	tag := m.pendingRevealTag
+	if tag == "" {
+		return nil
+	}
+	fromRow := m.pendingRevealFrom
+	m.pendingRevealTag = ""
+	m.pendingRevealFrom = 0
+
+	var tbl *table.Model
+	switch tag {
+	case "buckets":
+		tbl = &m.bucketTable
+	case "objects":
+		tbl = &m.objectTable
+	case "csv":
+		tbl = &m.csvTable
+	case "archive":
+		tbl = &m.archiveTable
+	default:
+		return nil
+	}
+	n := len(tbl.Rows())
+	if n == 0 {
+		m.tableReveal.Stop()
+		return nil
+	}
+	start := ui.ViewportStart(tbl)
+	vis := min(n-start, max(1, tbl.Height()))
+	if fromRow > 0 {
+		return m.tableReveal.StartFrom(tag, fromRow, start, vis, m.reduced())
+	}
+	return m.tableReveal.Start(tag, start, vis, m.reduced())
+}
+
+func (m *Model) renderTablePanel(tag string, tbl *table.Model, focused bool, title string) string {
+	return m.tableReveal.RenderTablePanel(tbl, tag, focused, title, m.shimmer.Step)
+}
+
+func (m *Model) loadingTablePanel(title, label string, width, bodyHeight int, focused bool, cols []int) string {
+	return ui.LoadingPanel(title, m.loadingLine(label), width, bodyHeight, m.shimmer.Step, focused, m.reduced(), cols)
+}
 func (m *Model) currentName() string {
 	i := m.objectTable.Cursor()
 	if i >= 0 && i < len(m.objectMaps) {
@@ -326,18 +387,6 @@ func (m *Model) isStarred() bool {
 		}
 	}
 	return false
-}
-
-func (m *Model) placeholder(label string) string {
-	if time.Since(m.loadingSince) < 180*time.Millisecond || m.reduced() {
-		return ui.MutedStyle().Render(label)
-	}
-	lines := []string{ui.BoldStyle().Render(label)}
-	for _, n := range []int{24, 16, 30, 20} {
-		line := strings.Repeat("░", n) + strings.Repeat(" ", 36-n) + "░░░░░░    ░░░░░░░░░░"
-		lines = append(lines, ui.MutedStyle().Render(ansi.Truncate(line, max(8, m.width-12), "")))
-	}
-	return strings.Join(lines, "\n")
 }
 
 func relativeAge(iso string, now time.Time) string {
