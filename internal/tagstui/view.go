@@ -340,16 +340,22 @@ func (mm *m) columnView(col focusCol, outerW, tableH int) string {
 	// The column title sits in the panel's top border, so the table gets the
 	// line a title row used to take; the row position rides in the bottom one.
 	bodyH := tableH + 1
+	tag := "keys"
+	if col == colValues {
+		tag = "values"
+	} else if col == colResources {
+		tag = "resources"
+	}
 	var body string
 	switch {
 	case loading:
-		body = fmt.Sprintf("%s Loading…", mm.spinner.View())
+		body = ui.LoadingBody(fmt.Sprintf("%s Loading…", mm.spinner.View()), innerW, bodyH, mm.shimmer.Step, false, nil)
 	case items == 0:
 		body = ui.MutedStyle().Render(ansi.Truncate(empty, innerW, "…"))
 	default:
 		tbl.SetWidth(innerW)
 		tbl.SetHeight(bodyH)
-		body = tbl.View()
+		body = mm.reveal.RenderTableView(tbl, tag, mm.shimmer.Step)
 	}
 	box := ui.TableBox(tbl, focused, title)
 	if loading || items == 0 {

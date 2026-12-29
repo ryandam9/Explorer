@@ -52,6 +52,8 @@ type m struct {
 
 	loading bool
 	spinner spinner.Model
+	shimmer ui.Shimmer
+	reveal  ui.TableReveal
 	partial []model.ExploreError
 
 	fwd map[string][]xref.Edge
@@ -129,7 +131,7 @@ func (mm *m) current() string {
 }
 
 func (mm *m) Init() tea.Cmd {
-	return tea.Batch(mm.spinner.Tick, mm.collectCmd())
+	return tea.Batch(mm.spinner.Tick, mm.collectCmd(), mm.shimmer.Start(false))
 }
 
 func (mm *m) collectCmd() tea.Cmd {
@@ -158,24 +160,63 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.spinner, cmd = mm.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !mm.loading {
+			mm.shimmer.Stop()
+		} else if cmd := mm.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := mm.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if mm.loading {
+			if cmd := mm.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case clearToastMsg:
 		mm.toast = ""
 
 	case edgesMsg:
 		mm.loading = false
+		mm.shimmer.Stop()
 		mm.partial = msg.errs
 		mm.fwd = xref.BuildForwardIndex(msg.edges)
 		mm.rev = xref.BuildIndex(msg.edges)
 		mm.recompute()
+		if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case tea.PasteMsg:
 		// A paste is its own message, not key presses (paste.go).
 		cmds = append(cmds, mm.handlePaste(msg))
 
 	case tea.KeyPressMsg:
+		mm.reveal.Stop()
 		cmds = append(cmds, mm.handleKey(msg)...)
 	}
 	return mm, tea.Batch(cmds...)
+}
+
+func (mm *m) startActiveReveal() tea.Cmd {
+	if mm.focus == paneUsedBy && len(mm.viewUsedBy) > 0 {
+		return mm.reveal.StartTable("usedBy", &mm.usedByTbl, false)
+	}
+	if len(mm.viewUses) > 0 {
+		return mm.reveal.StartTable("uses", &mm.usesTbl, false)
+	}
+	if len(mm.viewUsedBy) > 0 {
+		return mm.reveal.StartTable("usedBy", &mm.usedByTbl, false)
+	}
+	return nil
 }
 
 // recompute refreshes the result and table rows for the current centered
@@ -296,7 +337,7 @@ func (mm *m) handleKey(msg tea.KeyPressMsg) []tea.Cmd {
 		return cmds
 	case "r":
 		mm.loading = true
-		return append(cmds, mm.collectCmd(), mm.spinner.Tick)
+		return append(cmds, mm.collectCmd(), mm.spinner.Tick, mm.shimmer.Start(false))
 	case "tab":
 		mm.focus = (mm.focus + 1) % 2
 		return cmds
@@ -311,9 +352,15 @@ func (mm *m) handleKey(msg tea.KeyPressMsg) []tea.Cmd {
 		return cmds
 	case "enter":
 		mm.descend()
+		if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		return cmds
 	case "backspace", "esc":
 		mm.back()
+		if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		return cmds
 	case "up", "k":
 		mm.active().MoveUp(1)

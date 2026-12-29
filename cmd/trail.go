@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -186,7 +187,9 @@ This is the CLI twin of the summary TUI's 't' CloudTrail timeline.`,
 			}
 			return nil
 		}
-		if err := trail.Render(os.Stdout, events, outputFormat, noHeader); err != nil {
+		if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return trail.Render(w, events, outputFormat, noHeader)
+		}); err != nil {
 			return err
 		}
 		if truncated && table {

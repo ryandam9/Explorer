@@ -131,6 +131,8 @@ type m struct {
 	debug debugpane.Model
 
 	spinner   spinner.Model
+	shimmer   ui.Shimmer
+	reveal    ui.TableReveal
 	toast     string
 	toastExp  time.Time
 	showAbout bool
@@ -255,7 +257,7 @@ func (mm *m) cycleSort() {
 }
 
 func (mm *m) Init() tea.Cmd {
-	return tea.Batch(mm.spinner.Tick, mm.beginLoad())
+	return tea.Batch(mm.spinner.Tick, mm.beginLoad(), mm.shimmer.Start(false))
 }
 
 // beginLoad starts a fresh load: it bumps the generation, clears the inventory
@@ -368,6 +370,27 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.spinner, cmd = mm.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !mm.loading {
+			mm.shimmer.Stop()
+		} else if cmd := mm.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := mm.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if mm.loading {
+			if cmd := mm.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case clearToastMsg:
 		mm.toast = ""
 
@@ -382,12 +405,16 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			break // a newer load superseded this one
 		}
 		mm.loading = false
+		mm.shimmer.Stop()
 		if msg.err != nil {
 			mm.err = msg.err
 		} else {
 			mm.inv = msg.inv
 			mm.usage, mm.usageNotes, mm.usageLoading = nil, nil, len(msg.inv.Functions) > 0
 			mm.rebuild()
+			if cmd := mm.reveal.StartTable("main", &mm.tbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 			if mm.usageLoading {
 				cmds = append(cmds, mm.loadUsageCmd(msg.gen, msg.inv.Functions))
 			}
@@ -441,7 +468,23 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, mm.handlePaste(msg))
 
 	case tea.KeyPressMsg:
+		mm.reveal.Stop()
+		prevTab, prevFindings := mm.tab, mm.findingsActive
 		cmds = append(cmds, mm.handleKey(msg)...)
+		if mm.tab != prevTab && !mm.findingsActive && !mm.act.active && !mm.codeActive {
+			if cmd := mm.reveal.StartTable("main", &mm.tbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if mm.findingsActive && !prevFindings {
+			if cmd := mm.reveal.StartTable("findings", &mm.findingsTbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		if mm.loading {
+			if cmd := mm.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 
 	default:
 		// The activity form's text inputs blink their cursor via their own

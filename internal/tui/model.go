@@ -210,6 +210,8 @@ type tuiModel struct {
 
 	// Spinner for loading state
 	spinner spinner.Model
+	shimmer ui.Shimmer
+	reveal  ui.TableReveal
 
 	// Zone manager for mouse support
 	zones *zone.Manager
@@ -365,6 +367,9 @@ func NewModelWithSeed(ctx context.Context, eng *engine.Engine, configPath string
 		m.mergeResources(seed)
 		m.onResultsChanged()
 	}
+	if m.loading {
+		m.shimmer.Start(false)
+	}
 	return m
 }
 
@@ -375,7 +380,7 @@ func (m tuiModel) Init() tea.Cmd {
 		return tea.Batch(waitForChunk(m.chunks, m.scanGen), m.spinner.Tick)
 	}
 	go m.engine.StreamRun(m.scanCtx, m.chunks)
-	return tea.Batch(waitForChunk(m.chunks, m.scanGen), m.spinner.Tick)
+	return tea.Batch(waitForChunk(m.chunks, m.scanGen), m.spinner.Tick, m.shimmer.TickCmd())
 }
 
 // resetTaskProgress (re)derives the planned task set from the engine so the
@@ -403,6 +408,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.showSettings {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			if msg.String() == "esc" && !m.settings.EditMode() {
 				m.showSettings = false
 				return m, nil
@@ -432,6 +438,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.showHelp {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			switch msg.String() {
 			case "esc", ui.KeyHelp, "q":
 				m.showHelp = false
@@ -478,6 +485,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.showDebug {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			switch msg.String() {
 			case "esc", ui.KeyDebug, "q":
 				m.showDebug = false
@@ -518,6 +526,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.showErrors {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			switch msg.String() {
 			case "esc", "e", "q":
 				m.showErrors = false
@@ -545,6 +554,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.showCoverage {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			switch msg.String() {
 			case "esc", "c", "q":
 				m.showCoverage = false
@@ -571,6 +581,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.showAcctDiff {
 		switch msg := msg.(type) {
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			switch msg.String() {
 			case "esc", "D", "q":
 				m.showAcctDiff = false
@@ -719,6 +730,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case tea.KeyPressMsg:
+		m.reveal.Stop()
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
@@ -1179,7 +1191,9 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// switch; its data belongs to the old account/region view.
 			return m, tea.Batch(cmds...)
 		}
+		prevRows := len(m.table.Rows())
 		m.loading = false
+		m.shimmer.Stop()
 		m.applyChunk(msg.chunk)
 		// Drain whatever else is already buffered so a burst of page-level
 		// chunks costs one merge + view rebuild instead of one per chunk.
@@ -1199,6 +1213,15 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.onResultsChanged()
 		m.updateTableRows()
+		if prevRows == 0 && len(m.table.Rows()) > 0 {
+			if cmd := m.reveal.StartTable("main", &m.table, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if len(m.table.Rows()) > prevRows {
+			if cmd := m.reveal.StartTableFrom("main", &m.table, prevRows, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 		if closed {
 			m.done = true
 			m.finishWatchSweep()
@@ -1212,8 +1235,30 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 		m.loading = false
+		m.shimmer.Stop()
 		m.done = true
 		m.finishWatchSweep()
+
+	case ui.ShimmerTick:
+		if !m.loading || len(m.table.Rows()) > 0 {
+			m.shimmer.Stop()
+		} else if cmd := m.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := m.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if m.loading && len(m.table.Rows()) == 0 {
+			if cmd := m.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if cmd := m.reveal.StartTable("main", &m.table, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case engineSwitchedMsg:
 		m.switching = false
@@ -2691,7 +2736,12 @@ func (m tuiModel) renderTablePanel() string {
 	innerH := m.tableHeight() + 2
 
 	filterActive := m.filterText != "" || m.filterRegion != "" || m.filterState != ""
-	tableView := m.table.View()
+	var tableView string
+	if m.loading && len(m.table.Rows()) == 0 {
+		tableView = ui.LoadingBody(m.spinner.View()+" Scanning AWS resources…", max(10, inner-2), max(3, innerH-2), m.shimmer.Step, false, nil)
+	} else {
+		tableView = m.reveal.RenderTableView(&m.table, "main", m.shimmer.Step)
+	}
 
 	// When a filter is active but nothing matched, replace the empty table
 	// body with a helpful message so the user isn't staring at a blank panel.

@@ -102,6 +102,8 @@ type model struct {
 	showHelp  bool
 
 	spinner  spinner.Model
+	shimmer  ui.Shimmer
+	reveal   ui.TableReveal
 	err      error
 	toast    string
 	toastExp time.Time
@@ -178,7 +180,7 @@ func NewModel(ctx context.Context, awsCfg *config.AWSConfig, regions []string, a
 
 func (m *model) Init() tea.Cmd {
 	m.queuesLoading = true
-	return tea.Batch(m.spinner.Tick, m.loadQueuesCmd())
+	return tea.Batch(m.spinner.Tick, m.loadQueuesCmd(), m.shimmer.Start(false))
 }
 
 // detailKey identifies a queue across regions (the same queue name can exist
@@ -218,6 +220,29 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner, cmd = m.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !m.queuesLoading && !m.peekLoading && !m.detailLoading {
+			m.shimmer.Stop()
+		} else if cmd := m.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := m.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if m.queuesLoading || m.peekLoading || m.detailLoading {
+			if cmd := m.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if m.view == viewMessages && len(m.messages) > 0 {
+			if cmd := m.reveal.StartTable("messages", &m.msgTable, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+
 	case clearToastMsg:
 		m.toast = ""
 
@@ -230,7 +255,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.filterQueues()
 			if q, ok := m.selectedQueue(); ok {
 				m.detailLoading = true
-				cmds = append(cmds, m.loadDetailCmd(q))
+				cmds = append(cmds, m.loadDetailCmd(q), m.shimmer.Start(false))
 			}
 		}
 
@@ -254,6 +279,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.messages = msg.msgs
 			m.buildMessagesTable()
 			m.view = viewMessages
+			if cmd := m.reveal.StartTable("messages", &m.msgTable, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 
 	case metricsMsg:

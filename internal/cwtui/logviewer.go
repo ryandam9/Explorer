@@ -951,7 +951,7 @@ func (m *model) renderViewerTable(header string) string {
 	b.WriteString("\n")
 
 	if v.loading {
-		b.WriteString(fmt.Sprintf("  %s Loading full log…\n", m.spinner.View()))
+		b.WriteString(ui.LoadingBody(fmt.Sprintf("%s Loading full log…", m.spinner.View()), max(10, m.width-6), max(4, m.height-10), m.shimmer.Step, false, nil) + "\n")
 	} else if len(v.events) == 0 {
 		b.WriteString("  No log events in this window. Streaming for new events…\n")
 	} else {
@@ -964,7 +964,7 @@ func (m *model) renderViewerTable(header string) string {
 		}
 		v.table.SetWidth(v.tableWidth)
 		v.table.SetHeight(tableH)
-		b.WriteString(v.table.View() + "\n")
+		b.WriteString(m.reveal.RenderTableView(&v.table, "viewer", m.shimmer.Step) + "\n")
 		b.WriteString(" " + ui.TableScrollIndicator(&v.table))
 	}
 

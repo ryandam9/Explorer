@@ -124,6 +124,8 @@ type m struct {
 	enrichPending int
 
 	spinner   spinner.Model
+	shimmer   ui.Shimmer
+	reveal    ui.TableReveal
 	toast     string
 	toastExp  time.Time
 	showAbout bool
@@ -249,7 +251,7 @@ func (mm *m) cycleSort() {
 }
 
 func (mm *m) Init() tea.Cmd {
-	return tea.Batch(mm.spinner.Tick, mm.beginLoad())
+	return tea.Batch(mm.spinner.Tick, mm.beginLoad(), mm.shimmer.Start(false))
 }
 
 // beginLoad starts a fresh progressive load: it bumps the generation, clears the
@@ -414,6 +416,27 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.spinner, cmd = mm.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !mm.loading && !mm.runsLoading {
+			mm.shimmer.Stop()
+		} else if cmd := mm.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := mm.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if mm.loading || mm.runsLoading {
+			if cmd := mm.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case clearToastMsg:
 		mm.toast = ""
 
@@ -433,6 +456,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			mm.inv = msg.inv
 			mm.rebuild()
+			if cmd := mm.reveal.StartTable("main", &mm.tbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 			// Phase 2: enrich each region's jobs in the background.
 			cmds = append(cmds, mm.enrichCmds(msg.gen)...)
 		}
@@ -453,6 +479,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		mm.runsTbl.SetRows(rows)
 		mm.runsTbl.SetCursor(0)
+		if cmd := mm.reveal.StartTable("runs", &mm.runsTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case defMsg:
 		mm.defLoading = false
@@ -475,10 +504,40 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, mm.handlePaste(msg))
 
 	case tea.KeyPressMsg:
+		mm.reveal.Stop()
+		prevTab, prevFindings := mm.tab, mm.findingsActive
 		cmds = append(cmds, mm.handleKey(msg)...)
+		if mm.tab != prevTab && !mm.runsActive && !mm.findingsActive {
+			if cmd := mm.reveal.StartTable("main", &mm.tbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if mm.findingsActive && !prevFindings {
+			if cmd := mm.reveal.StartTable("findings", &mm.findingsTbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+	}
+
+	if mm.loading || mm.runsLoading {
+		if cmd := mm.shimmer.Start(false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	} else if mm.shimmer.Active {
+		mm.shimmer.Stop()
 	}
 
 	return mm, tea.Batch(cmds...)
+}
+
+func (mm *m) startActiveReveal() tea.Cmd {
+	switch {
+	case mm.runsActive:
+		return mm.reveal.StartTable("runs", &mm.runsTbl, false)
+	case mm.findingsActive:
+		return mm.reveal.StartTable("findings", &mm.findingsTbl, false)
+	default:
+		return mm.reveal.StartTable("main", &mm.tbl, false)
+	}
 }
 
 func (mm *m) handleKey(msg tea.KeyPressMsg) []tea.Cmd {

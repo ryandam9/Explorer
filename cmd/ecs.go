@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -74,7 +75,9 @@ Needs ecs:ListClusters, ecs:ListTasks and ecs:DescribeTasks.`,
 			fmt.Println("No stopped tasks found in the lookup window (ECS keeps them ~1h).")
 			return nil
 		}
-		if err := ecstriage.Render(os.Stdout, recs, outputFormat, noHeader); err != nil {
+		if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return ecstriage.Render(w, recs, outputFormat, noHeader)
+		}); err != nil {
 			return fmt.Errorf("rendering report: %w", err)
 		}
 		return nil

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -109,7 +110,9 @@ var lambdaFunctionsCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return lambdatui.RenderFunctions(os.Stdout, inv.Functions, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return lambdatui.RenderFunctions(w, inv.Functions, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -130,7 +133,9 @@ var lambdaLayersCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return lambdatui.RenderLayers(os.Stdout, inv.Layers, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return lambdatui.RenderLayers(w, inv.Layers, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -152,7 +157,9 @@ var lambdaEventSourcesCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return lambdatui.RenderEventSources(os.Stdout, inv.EventSources, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return lambdatui.RenderEventSources(w, inv.EventSources, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -298,7 +305,9 @@ matches — to the downloads directory, or --out FILE — and prints its path.`,
 				return fmt.Errorf("writing %s: %w", path, err)
 			}
 			fmt.Fprintln(os.Stdout, path)
-		} else if err := lambdatui.RenderActivity(os.Stdout, report, outputFormat, noHeader); err != nil {
+		} else if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return lambdatui.RenderActivity(w, report, outputFormat, noHeader)
+		}); err != nil {
 			return err
 		}
 		if report.StatsErr != nil && (report.Scan == nil || report.Scan.Err != nil) {

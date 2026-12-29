@@ -98,6 +98,8 @@ type m struct {
 	filterActive bool
 
 	spinner   spinner.Model
+	shimmer   ui.Shimmer
+	reveal    ui.TableReveal
 	toast     string
 	showAbout bool
 	overlayVP viewport.Model // scrolls the help overlay (i)
@@ -169,7 +171,7 @@ func resourceColumns(showName bool) []table.Column {
 }
 
 func (mm *m) Init() tea.Cmd {
-	return tea.Batch(mm.spinner.Tick, mm.loadKeysCmd())
+	return tea.Batch(mm.spinner.Tick, mm.loadKeysCmd(), mm.shimmer.Start(false))
 }
 
 func (mm *m) loadKeysCmd() tea.Cmd {
@@ -217,6 +219,30 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.spinner, cmd = mm.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !mm.loadingKeys && !mm.loadingValues && !mm.loadingResources {
+			mm.shimmer.Stop()
+		} else if cmd := mm.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := mm.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if mm.loadingKeys || mm.loadingValues || mm.loadingResources {
+			if cmd := mm.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else {
+			tag, tbl := mm.activeRevealTarget()
+			if cmd := mm.reveal.StartTable(tag, tbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+
 	case clearToastMsg:
 		mm.toast = ""
 
@@ -228,6 +254,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.keysTbl.SetRows(keyRows(msg.keys, mm.keyCounts))
 		mm.keysTbl.SetCursor(0)
 		mm.ensureCounts(colKeys, &cmds)
+		if cmd := mm.reveal.StartTable("keys", &mm.keysTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case valuesMsg:
 		mm.loadingValues = false
@@ -238,6 +267,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.key == mm.selectedKey {
 			mm.valuesTbl.SetRows(valueRows(msg.values, mm.valueCounts[msg.key]))
 			mm.valuesTbl.SetCursor(0)
+			if cmd := mm.reveal.StartTable("values", &mm.valuesTbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 		mm.ensureCounts(colValues, &cmds)
 
@@ -249,6 +281,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.desc == mm.filterDesc {
 			mm.setResourceRows(msg.resources)
 			mm.resTbl.SetCursor(0)
+			if cmd := mm.reveal.StartTable("resources", &mm.resTbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 
 	case countMsg:
@@ -264,10 +299,30 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, mm.handlePaste(msg))
 
 	case tea.KeyPressMsg:
+		mm.reveal.Stop()
 		cmds = append(cmds, mm.handleKey(msg)...)
 	}
 
+	if mm.loadingKeys || mm.loadingValues || mm.loadingResources {
+		if cmd := mm.shimmer.Start(false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	} else if mm.shimmer.Active {
+		mm.shimmer.Stop()
+	}
+
 	return mm, tea.Batch(cmds...)
+}
+
+func (mm *m) activeRevealTarget() (string, *table.Model) {
+	switch mm.focus {
+	case colValues:
+		return "values", &mm.valuesTbl
+	case colResources:
+		return "resources", &mm.resTbl
+	default:
+		return "keys", &mm.keysTbl
+	}
 }
 
 func (mm *m) handleKey(msg tea.KeyPressMsg) []tea.Cmd {

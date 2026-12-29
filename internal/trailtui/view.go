@@ -113,6 +113,11 @@ func regionBadge(regions []string) string {
 }
 
 func (m Model) bodyView() string {
+	if m.loading && len(m.all) == 0 {
+		bodyH := max(3, lipgloss.Height(m.tbl.View()))
+		headline := m.spin.View() + " loading CloudTrail events…"
+		return ui.LoadingPanel("Events", headline, m.width, bodyH, m.shimmer.Step, true, false, nil)
+	}
 	if m.loadErr != nil {
 		msg := ui.ErrorStyle().Render("✗ "+m.loadErr.Error()) + "\n\n" +
 			ui.MutedStyle().Render("CloudTrail LookupEvents needs the cloudtrail:LookupEvents permission.")
@@ -129,7 +134,7 @@ func (m Model) bodyView() string {
 		}
 		return lipgloss.NewStyle().Padding(1, 2).Render(ui.MutedStyle().Render(hint))
 	}
-	return ui.TablePanel(&m.tbl, true, "Events")
+	return m.reveal.RenderTablePanel(&m.tbl, "events", true, "Events", m.shimmer.Step)
 }
 
 func (m Model) statusBarView() string {

@@ -61,7 +61,13 @@ func (mm *m) viewString() string {
 	}
 
 	if mm.loading {
-		b.WriteString(fmt.Sprintf("\n  %s Scanning the account for relationships…", mm.spinner.View()))
+		badge := 0
+		if ui.RegionBadge(mm.regions, mm.allRegions) != "" {
+			badge = 1
+		}
+		bodyH := max(3, mm.height-badge-1-1-1-2)
+		headline := fmt.Sprintf("%s Scanning the account for relationships…", mm.spinner.View())
+		b.WriteString(ui.LoadingPanel("Related", headline, mm.width, bodyH, mm.shimmer.Step, true, false, nil))
 	} else {
 		b.WriteString(mm.panels())
 		if note := mm.partialNote(); note != "" {
@@ -170,7 +176,11 @@ func (mm *m) panel(pane focusPane, title string, tbl *table.Model, items int, em
 	} else {
 		tbl.SetWidth(innerW)
 		tbl.SetHeight(bodyH)
-		body = tbl.View()
+		tag := "uses"
+		if pane == paneUsedBy {
+			tag = "usedBy"
+		}
+		body = mm.reveal.RenderTableView(tbl, tag, mm.shimmer.Step)
 	}
 	box.Width, box.Height = innerW+4, bodyH
 	return box.Render(body)

@@ -47,7 +47,7 @@ type Shimmer struct {
 // when already active is a no-op so overlapping loads don't stack ticks.
 func (s *Shimmer) Start(reduced bool) tea.Cmd {
 	style := ActiveAnimationStyle()
-	if reduced || style == AnimOff || style == AnimSubtle {
+	if reduced || ReducedMotionEnabled() || style == AnimOff || style == AnimSubtle {
 		s.Stop()
 		return nil
 	}
@@ -149,7 +149,7 @@ func (r *TableReveal) StartFrom(tag string, fromRow, viewportStart, viewportRows
 
 func (r *TableReveal) start(tag string, style AnimationStyle, fromRow, viewportStart, viewportRows, frames int, withStubs, reduced bool) tea.Cmd {
 	r.id++
-	if reduced || style == AnimOff || frames <= 0 || viewportRows <= 0 {
+	if reduced || ReducedMotionEnabled() || style == AnimOff || frames <= 0 || viewportRows <= 0 {
 		r.tag = ""
 		r.frame = 0
 		r.totalFrames = 0
@@ -230,6 +230,17 @@ func (r TableReveal) RowProgress(row int) float64 {
 	return p
 }
 
+// RenderTableView returns t.View() with the active reveal transition applied
+// for tag, preserving existing FormatCell callbacks and keeping the cursor row
+// readable. Use this when the caller renders its own Box around the table.
+func (r TableReveal) RenderTableView(t *table.Model, tag string, shimmerStep int) string {
+	if !r.ActiveFor(tag) || len(t.Rows()) == 0 {
+		return t.View()
+	}
+	tbl := r.animatedCopy(t, shimmerStep)
+	return tbl.View()
+}
+
 // RenderTablePanel renders t in the standard TablePanel frame, applying the
 // active animation style's true-color fade / glide transition when active for
 // tag. Existing FormatCell callbacks are preserved and composed cleanly, and
@@ -238,6 +249,11 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 	if !r.ActiveFor(tag) || len(t.Rows()) == 0 {
 		return TablePanel(t, focused, title, info...)
 	}
+	tbl := r.animatedCopy(t, shimmerStep)
+	return TablePanel(&tbl, focused, title, info...)
+}
+
+func (r TableReveal) animatedCopy(t *table.Model, shimmerStep int) table.Model {
 	tbl := *t
 	prevFmt := tbl.FormatCell
 	cursor := tbl.Cursor()
@@ -260,12 +276,6 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 		if rp >= 0.96 {
 			return value
 		}
-		if rp <= 0 {
-			if r.withStubs {
-				return ShimmerCellStub(col, width, row, shimmerStep)
-			}
-			return ""
-		}
 
 		eased := EaseOutCubic(rp)
 		plain := ansi.Strip(value)
@@ -279,11 +289,13 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 			}
 		}
 
-		// True-color opacity fade from the theme's canvas base into text color.
-		// Aurora adds a soft leading-edge accent glow on the primary column
-		// before settling smoothly into crisp text.
+		// True-color opacity fade from the theme's canvas base (0% opacity at
+		// rp=0) smoothly into text color. Aurora adds a soft leading-edge
+		// accent glow on the primary column before settling into crisp text.
 		var hex string
-		if style == AnimAurora && col == 1 && rp < 0.78 {
+		if rp <= 0 {
+			hex = baseHex
+		} else if style == AnimAurora && col == 1 && rp < 0.78 {
 			if rp < 0.40 {
 				hex = BlendHex(baseHex, accentHex, eased/EaseOutCubic(0.40))
 			} else {
@@ -295,7 +307,34 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 		return lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(plain)
 	}
 	tbl.UpdateViewport()
-	return TablePanel(&tbl, focused, title, info...)
+	return tbl
+}
+
+// StartTable begins a smooth staggered reveal over t's currently visible
+// viewport rows. It is a no-op when t has no rows or animations are off.
+func (r *TableReveal) StartTable(tag string, t *table.Model, reduced bool) tea.Cmd {
+	if t == nil || len(t.Rows()) == 0 {
+		r.Stop()
+		return nil
+	}
+	start := ViewportStart(t)
+	vis := min(len(t.Rows())-start, max(1, t.Height()))
+	return r.Start(tag, start, vis, reduced)
+}
+
+// StartTableFrom begins a staggered reveal affecting only newly appended rows
+// (index >= fromRow) that fall within t's visible viewport, leaving rows
+// already on screen untouched.
+func (r *TableReveal) StartTableFrom(tag string, t *table.Model, fromRow int, reduced bool) tea.Cmd {
+	if t == nil || len(t.Rows()) <= fromRow {
+		return nil
+	}
+	start := ViewportStart(t)
+	vis := min(len(t.Rows())-start, max(1, t.Height()))
+	if fromRow >= start+vis {
+		return nil // appended rows are below the visible viewport
+	}
+	return r.StartFrom(tag, fromRow, start, vis, reduced)
 }
 
 // ViewportStart returns the topmost visible row index of t, so a staggered
@@ -335,7 +374,7 @@ func ScannerBar(w, step int, reduced bool) string {
 	if w <= 0 {
 		return ""
 	}
-	if reduced || w < 6 || ActiveAnimationStyle() == AnimOff {
+	if reduced || ReducedMotionEnabled() || w < 6 || ActiveAnimationStyle() == AnimOff {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color(ColorBorder())).Render(strings.Repeat("─", w))
 	}
 	return GlowingBeam(w, step)
@@ -346,6 +385,29 @@ func SkeletonRow(row, maxW int, colWidths []int, step int) string {
 	return SilkSkeletonRow(row, maxW, colWidths, step)
 }
 
+// LoadingBody renders the inner content of a loading panel using the active
+// AnimationStyle, for callers that frame the body inside their own Box.
+func LoadingBody(headline string, innerW, bodyH, step int, reduced bool, colWidths []int) string {
+	innerW = max(4, innerW)
+	bodyH = max(3, bodyH)
+	style := ActiveAnimationStyle()
+	if reduced || ReducedMotionEnabled() {
+		style = AnimOff
+	}
+	switch style {
+	case AnimAurora:
+		return renderAuroraLoadingBody(headline, innerW, bodyH, step)
+	case AnimBeam:
+		return renderBeamLoadingBody(headline, innerW, bodyH, step)
+	case AnimSlide:
+		return renderSlideLoadingBody(headline, innerW, bodyH, step, colWidths)
+	case AnimSubtle, AnimOff:
+		return renderCenteredCaption(headline, innerW, bodyH)
+	default:
+		return renderAuroraLoadingBody(headline, innerW, bodyH, step)
+	}
+}
+
 // LoadingPanel renders the table loading panel inside the standard Box frame
 // using the currently selected AnimationStyle (Aurora wave, Minimalist beam,
 // Sleek true-color skeleton, Subtle spinner, or static Off), preserving exact
@@ -354,25 +416,7 @@ func LoadingPanel(title, headline string, width, bodyHeight, step int, focused, 
 	panelW := max(8, width)
 	bodyH := max(3, bodyHeight)
 	innerW := max(4, panelW-4)
-
-	style := ActiveAnimationStyle()
-	if reduced {
-		style = AnimOff
-	}
-
-	var body string
-	switch style {
-	case AnimAurora:
-		body = renderAuroraLoadingBody(headline, innerW, bodyH, step)
-	case AnimBeam:
-		body = renderBeamLoadingBody(headline, innerW, bodyH, step)
-	case AnimSlide:
-		body = renderSlideLoadingBody(headline, innerW, bodyH, step, colWidths)
-	case AnimSubtle, AnimOff:
-		body = renderCenteredCaption(headline, innerW, bodyH)
-	default:
-		body = renderAuroraLoadingBody(headline, innerW, bodyH, step)
-	}
+	body := LoadingBody(headline, innerW, bodyH, step, reduced, colWidths)
 
 	bc := ColorTableBorder()
 	if focused {

@@ -165,14 +165,14 @@ func (mm *m) renderTable() string {
 
 	switch {
 	case mm.loading:
-		b.WriteString(fmt.Sprintf("\n  %s Loading EMR clusters…", mm.spinner.View()))
+		b.WriteString(ui.LoadingPanel("Clusters", fmt.Sprintf("%s Loading EMR clusters…", mm.spinner.View()), mm.width, max(3, lipgloss.Height(mm.tbl.View())), mm.shimmer.Step, true, false, nil))
 	case len(mm.view) == 0:
 		b.WriteString("\n  No clusters found in scope.")
 	default:
 		// The shared table auto-fits columns, scrolls wide column sets, and draws
 		// its own vertical scrollbar; the panel's borders carry the title, the
 		// hidden-column marker and the row position like every table dashboard.
-		b.WriteString(ui.TablePanel(&mm.tbl, true, fmt.Sprintf("Clusters (%d)", len(mm.view))))
+		b.WriteString(mm.reveal.RenderTablePanel(&mm.tbl, "main", true, fmt.Sprintf("Clusters (%d)", len(mm.view)), mm.shimmer.Step))
 	}
 
 	// The selected cluster's state-change reason (terminated-with-errors etc.)
@@ -201,7 +201,7 @@ func (mm *m) renderSubTable(tbl *table.Model, head, foot string) string {
 		footLines = lipgloss.Height(foot)
 	}
 	mm.fitTable(tbl, lipgloss.Height(head), footLines)
-	out := head + "\n" + ui.TablePanel(tbl, true, "")
+	out := head + "\n" + mm.reveal.RenderTablePanel(tbl, "sub", true, "", mm.shimmer.Step)
 	if foot != "" {
 		out += "\n" + foot
 	}
@@ -218,7 +218,7 @@ func (mm *m) renderHDFS() string {
 
 	switch {
 	case mm.hdfsLoading:
-		return head + fmt.Sprintf("\n\n  %s Querying the NameNode…", mm.spinner.View())
+		return head + "\n" + ui.LoadingPanel("HDFS", fmt.Sprintf("%s Querying the NameNode…", mm.spinner.View()), mm.width, max(3, mm.height-lipgloss.Height(head)-4), mm.shimmer.Step, true, false, nil)
 	case mm.hdfsErr != nil && emrconn.IsUnreachable(mm.hdfsErr):
 		return head + "\n\n" + emrconn.ConnectHelp(mm.hdfsCluster.MasterDNS, namenodePort(mm.dialer))
 	case mm.hdfsErr != nil:

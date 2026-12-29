@@ -92,10 +92,11 @@ func (m Model) bodyView() string {
 			ui.MutedStyle().Render("No rows match the current filter."))
 	}
 	if m.loading {
-		return lipgloss.NewStyle().Padding(1, 2).Render(
-			ui.MutedStyle().Render(m.spin.View() + " waiting for CloudTrail Lake…"))
+		bodyH := max(3, m.height-lipgloss.Height(m.headerView())-chromeHeight)
+		headline := m.spin.View() + " waiting for CloudTrail Lake…"
+		return ui.LoadingPanel("Results", headline, m.width, bodyH, m.shimmer.Step, true, false, nil)
 	}
-	return ui.TablePanel(&m.tbl, true, "Results")
+	return m.reveal.RenderTablePanel(&m.tbl, "results", true, "Results", m.shimmer.Step)
 }
 
 func (m Model) statusBarView() string {

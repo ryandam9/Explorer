@@ -79,7 +79,9 @@ This is the CLI twin of the summary TUI's Ctrl+P jump palette.`,
 			fmt.Printf("No resources match %q in %s.\n", query, regionScopeLabel(eng.EffectiveRegions()))
 			return nil
 		}
-		return renderFindResults(os.Stdout, matched, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return renderFindResults(w, matched, outputFormat, noHeader)
+		})
 	},
 }
 

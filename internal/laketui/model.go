@@ -69,9 +69,11 @@ type Model struct {
 
 	overlay overlayKind
 
-	spin   spinner.Model
-	status string
-	debug  debugpane.Model
+	spin    spinner.Model
+	shimmer ui.Shimmer
+	reveal  ui.TableReveal
+	status  string
+	debug   debugpane.Model
 
 	width, height int
 }
@@ -94,7 +96,7 @@ func New(ctx context.Context, cfg aws.Config, sql string, opts traillake.QueryOp
 		table.WithFrozenColumns(1),
 	)
 
-	return Model{
+	m := Model{
 		ctx:      ctx,
 		cfg:      cfg,
 		sql:      sql,
@@ -108,13 +110,15 @@ func New(ctx context.Context, cfg aws.Config, sql string, opts traillake.QueryOp
 		sortCol:  -1,
 		spin:     sp,
 	}
+	m.shimmer.Start(false)
+	return m
 }
 
 // PageTitle implements ui.Titled.
 func (m Model) PageTitle() string { return "CloudTrail Lake" }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.load(), m.spin.Tick)
+	return tea.Batch(m.load(), m.spin.Tick, m.shimmer.TickCmd())
 }
 
 func (m Model) load() tea.Cmd {
@@ -146,20 +150,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
 
+	case ui.ShimmerTick:
+		if !m.loading {
+			m.shimmer.Stop()
+			return m, nil
+		}
+		return m, m.shimmer.Advance(msg)
+
+	case ui.TableRevealTick:
+		return m, m.reveal.Advance(msg)
+
+	case ui.AnimationChangedMsg:
+		if m.loading {
+			return m, m.shimmer.Start(false)
+		}
+		return m, m.reveal.StartTable("results", &m.tbl, false)
+
 	case loadedMsg:
 		m.loading = false
+		m.shimmer.Stop()
 		m.loadErr = msg.err
 		m.result = msg.result
 		m.allRows = msg.result.Rows
 		m.baseCols = m.columnsFor(msg.result.Columns)
 		m.rebuild()
-		return m, nil
+		return m, m.reveal.StartTable("results", &m.tbl, false)
 
 	case tea.PasteMsg:
 		// A paste is its own message, not key presses (paste.go).
 		return m, m.handlePaste(msg)
 
 	case tea.KeyPressMsg:
+		m.reveal.Stop()
 		return m.handleKey(msg)
 	}
 	return m, nil

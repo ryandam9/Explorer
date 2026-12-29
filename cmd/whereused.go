@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -84,7 +85,9 @@ This is the CLI generalization of the summary TUI's 'x' cross-reference.`,
 		// Results first, then the diagnostics (ambiguity warning, collection-error
 		// summary), so the report isn't buried under the error block.
 		result := xref.WhereUsed(target, xref.BuildIndex(edges))
-		if err := xref.Render(os.Stdout, result, outputFormat, noHeader); err != nil {
+		if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return xref.Render(w, result, outputFormat, noHeader)
+		}); err != nil {
 			return fmt.Errorf("rendering report: %w", err)
 		}
 		warnAmbiguousTarget(os.Stderr, args[0], edges, color)

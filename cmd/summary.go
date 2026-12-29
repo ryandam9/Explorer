@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -131,7 +132,9 @@ unchanged account diffs clean.`,
 		if len(rows) == 0 {
 			// Name the scanned scope so "none" is diagnosable (§3).
 			fmt.Printf("No resources found in %s.\n", regionScopeLabel(eng.EffectiveRegions()))
-		} else if err := summary.Render(os.Stdout, rows, outputFormat, noHeader); err != nil {
+		} else if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return summary.Render(w, rows, outputFormat, noHeader)
+		}); err != nil {
 			return fmt.Errorf("rendering summary: %w", err)
 		}
 
@@ -236,7 +239,9 @@ func runBaselineOrDiff(resources []model.Resource, accountID string, regions []s
 	}
 
 	rep := acctsnap.NewReport(baseline, acctsnap.Diff(baseline, live))
-	return acctsnap.Render(os.Stdout, rep, outputFormat, noHeader)
+	return renderCLITable(nil, outputFormat, noHeader, func(w io.Writer) error {
+		return acctsnap.Render(w, rep, outputFormat, noHeader)
+	})
 }
 
 func init() {

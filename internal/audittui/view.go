@@ -100,6 +100,11 @@ func (m Model) headerView() string {
 }
 
 func (m Model) bodyView() string {
+	if m.scanning && len(m.all) == 0 {
+		bodyH := max(3, lipgloss.Height(m.tbl.View()))
+		headline := m.spin.View() + " scanning regions for cost findings…"
+		return ui.LoadingPanel("Findings", headline, m.width, bodyH, m.shimmer.Step, true, false, nil)
+	}
 	if !m.scanning && len(m.all) == 0 {
 		msg := ui.SuccessStyle().Render("✓ No cost waste found.")
 		if len(m.errs) > 0 {
@@ -107,7 +112,7 @@ func (m Model) bodyView() string {
 		}
 		return lipgloss.NewStyle().Padding(1, 2).Render(msg)
 	}
-	return ui.TablePanel(&m.tbl, true, "Findings")
+	return m.reveal.RenderTablePanel(&m.tbl, "findings", true, "Findings", m.shimmer.Step)
 }
 
 func (m Model) statusBarView() string {

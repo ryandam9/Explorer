@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -73,7 +74,9 @@ The report is read-only and best-effort: a denied API call skips that source
 			fmt.Printf("Nothing expires within %d days.\n", within)
 			return nil
 		}
-		if err := expiry.Render(os.Stdout, items, outputFormat, noHeader); err != nil {
+		if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return expiry.Render(w, items, outputFormat, noHeader)
+		}); err != nil {
 			return fmt.Errorf("rendering report: %w", err)
 		}
 		return nil

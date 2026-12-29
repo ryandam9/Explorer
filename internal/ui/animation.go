@@ -78,6 +78,16 @@ func AnimationStyleNames() []string {
 // it live. Defaults to 0 (AnimAurora).
 var activeAnimIdx atomic.Int32
 
+// reducedMotionFlag mirrors ui.reducedMotion globally so every TUI and shared
+// helper honors reduced motion without extra constructor plumbing.
+var reducedMotionFlag atomic.Bool
+
+// SetReducedMotion enables or disables reduced-motion mode globally.
+func SetReducedMotion(on bool) { reducedMotionFlag.Store(on) }
+
+// ReducedMotionEnabled reports whether reduced-motion mode is active.
+func ReducedMotionEnabled() bool { return reducedMotionFlag.Load() }
+
 // SetAnimationStyle selects the active animation style by name (case-
 // insensitive). Empty or unknown values fall back to AnimAurora.
 func SetAnimationStyle(name string) {

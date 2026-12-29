@@ -87,8 +87,10 @@ type Model struct {
 	overlay   overlayKind
 	errScroll int
 
-	spin   spinner.Model
-	status string // transient message in the status bar (copy/export results)
+	spin    spinner.Model
+	shimmer ui.Shimmer
+	reveal  ui.TableReveal
+	status  string // transient message in the status bar (copy/export results)
 
 	debug debugpane.Model // "~" live activity overlay
 
@@ -115,7 +117,7 @@ func New(regions []string, allRegions bool, ch <-chan audit.CostChunk) Model {
 		table.WithFrozenColumns(2),
 	)
 
-	return Model{
+	m := Model{
 		ch:          ch,
 		regions:     len(regions),
 		regionNames: regions,
@@ -126,13 +128,15 @@ func New(regions []string, allRegions bool, ch <-chan audit.CostChunk) Model {
 		sortCol:     -1,
 		spin:        sp,
 	}
+	m.shimmer.Start(false)
+	return m
 }
 
 // PageTitle implements ui.Titled.
 func (m Model) PageTitle() string { return "Audit › Cost" }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(waitForChunk(m.ch), m.spin.Tick)
+	return tea.Batch(waitForChunk(m.ch), m.spin.Tick, m.shimmer.TickCmd())
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -159,23 +163,51 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
 
+	case ui.ShimmerTick:
+		if !m.scanning || len(m.all) > 0 {
+			m.shimmer.Stop()
+			return m, nil
+		}
+		return m, m.shimmer.Advance(msg)
+
+	case ui.TableRevealTick:
+		return m, m.reveal.Advance(msg)
+
+	case ui.AnimationChangedMsg:
+		if m.scanning && len(m.all) == 0 {
+			return m, m.shimmer.Start(false)
+		}
+		return m, m.reveal.StartTable("findings", &m.tbl, false)
+
 	case chunkMsg:
 		if !msg.ok {
 			m.scanning = false
+			m.shimmer.Stop()
 			return m, nil
 		}
+		prevRows := len(m.tbl.Rows())
 		m.scanned++
 		m.all = append(m.all, msg.chunk.Findings...)
 		findings.Sort(m.all)
 		m.errs = append(m.errs, msg.chunk.Errors...)
 		m.rebuild()
-		return m, waitForChunk(m.ch)
+		var revealCmd tea.Cmd
+		if len(m.all) > 0 {
+			m.shimmer.Stop()
+		}
+		if prevRows == 0 && len(m.tbl.Rows()) > 0 {
+			revealCmd = m.reveal.StartTable("findings", &m.tbl, false)
+		} else if len(m.tbl.Rows()) > prevRows {
+			revealCmd = m.reveal.StartTableFrom("findings", &m.tbl, prevRows, false)
+		}
+		return m, tea.Batch(waitForChunk(m.ch), revealCmd)
 
 	case tea.PasteMsg:
 		// A paste is its own message, not key presses (paste.go).
 		return m, m.handlePaste(msg)
 
 	case tea.KeyPressMsg:
+		m.reveal.Stop()
 		return m.handleKey(msg)
 	}
 	return m, nil

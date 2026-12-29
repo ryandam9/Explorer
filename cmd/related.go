@@ -251,7 +251,9 @@ This generalizes 'whereused' (which answers only the "used by" direction).`,
 		// warning, collection-error summary, slow-scan hint) follow at the end so
 		// they don't bury the report. This matches the streaming commands, which
 		// also summarize errors after the rows.
-		if err := xref.RenderRelated(os.Stdout, result, outFormat, noHeader, showUses, showUsedBy, result.Partial); err != nil {
+		if err := renderCLITable(ctx, outFormat, noHeader, func(w io.Writer) error {
+			return xref.RenderRelated(w, result, outFormat, noHeader, showUses, showUsedBy, result.Partial)
+		}); err != nil {
 			return fmt.Errorf("rendering report: %w", err)
 		}
 		// Deletion-risk estimate (#398): a human-only summary of the blast radius

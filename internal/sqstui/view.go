@@ -117,7 +117,7 @@ func (m *model) renderSidebar(width int) string {
 	b.WriteString("\n")
 
 	if m.queuesLoading {
-		b.WriteString(fmt.Sprintf("  %s Loading queues…\n", m.spinner.View()))
+		b.WriteString(ui.LoadingBody(fmt.Sprintf("%s Loading queues…", m.spinner.View()), max(8, width-4), max(3, m.height-10), m.shimmer.Step, false, nil) + "\n")
 	} else if len(m.filtered) == 0 {
 		b.WriteString("  No queues found.\n")
 	} else {
@@ -208,7 +208,7 @@ func (m *model) renderOverviewPanel(width int) string {
 	d, haveDetail := m.details[detailKey(q)]
 	switch {
 	case m.detailLoading && !haveDetail:
-		b.WriteString(fmt.Sprintf("\n  %s Loading queue attributes…\n", m.spinner.View()))
+		b.WriteString("\n" + ui.LoadingBody(fmt.Sprintf("%s Loading queue attributes…", m.spinner.View()), max(10, width-4), max(4, m.height-12), m.shimmer.Step, false, nil) + "\n")
 	case haveDetail && d.AttrsErr != nil:
 		// A failed read is a failed read — never rendered as empty values.
 		writeWrapped("")
@@ -341,7 +341,7 @@ func (m *model) renderMessagesPanel(width int) string {
 		}
 		m.msgTable.SetWidth(width - 2)
 		m.msgTable.SetHeight(tableH)
-		b.WriteString(m.msgTable.View() + "\n")
+		b.WriteString(m.reveal.RenderTableView(&m.msgTable, "messages", m.shimmer.Step) + "\n")
 		if s := ui.TableScrollIndicator(&m.msgTable); s != "" {
 			b.WriteString(" " + s)
 		}

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -105,7 +106,9 @@ var glueJobsCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return gluetui.RenderJobs(os.Stdout, inv.Jobs, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return gluetui.RenderJobs(w, inv.Jobs, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -126,7 +129,9 @@ var glueCrawlersCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return gluetui.RenderCrawlers(os.Stdout, inv.Crawlers, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return gluetui.RenderCrawlers(w, inv.Crawlers, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -147,7 +152,9 @@ var glueTriggersCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return gluetui.RenderTriggers(os.Stdout, inv.Triggers, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return gluetui.RenderTriggers(w, inv.Triggers, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -168,7 +175,9 @@ var glueWorkflowsCmd = &cobra.Command{
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		return gluetui.RenderWorkflows(os.Stdout, inv.Workflows, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return gluetui.RenderWorkflows(w, inv.Workflows, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -199,7 +208,9 @@ var glueRunsCmd = &cobra.Command{
 			return fmt.Errorf("failed to get runs for job %q in %s: %w", args[0], region, err)
 		}
 		runs = gluetui.FilterRunsByStatus(runs, glueRunsStatus)
-		return gluetui.RenderRuns(os.Stdout, runs, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return gluetui.RenderRuns(w, runs, outputFormat, noHeader)
+		})
 	},
 }
 

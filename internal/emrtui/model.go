@@ -170,6 +170,8 @@ type m struct {
 	enrichPending int
 
 	spinner   spinner.Model
+	shimmer   ui.Shimmer
+	reveal    ui.TableReveal
 	toast     string
 	toastExp  time.Time
 	showAbout bool
@@ -357,7 +359,7 @@ func (mm *m) layoutTable() {
 }
 
 func (mm *m) Init() tea.Cmd {
-	return tea.Batch(mm.spinner.Tick, mm.beginLoad())
+	return tea.Batch(mm.spinner.Tick, mm.beginLoad(), mm.shimmer.Start(false))
 }
 
 // beginLoad starts a fresh progressive load: it bumps the generation, clears the
@@ -553,6 +555,27 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.spinner, cmd = mm.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !mm.emrAnyLoading() {
+			mm.shimmer.Stop()
+		} else if cmd := mm.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := mm.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if mm.emrAnyLoading() {
+			if cmd := mm.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if cmd := mm.startActiveReveal(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
 	case clearToastMsg:
 		mm.toast = ""
 
@@ -572,6 +595,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			mm.inv = msg.inv
 			mm.rebuild()
+			if cmd := mm.reveal.StartTable("main", &mm.tbl, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 			// Phase 2: enrich each region's clusters in the background.
 			cmds = append(cmds, mm.enrichCmds(msg.gen)...)
 		}
@@ -587,6 +613,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.stepsErr = msg.err
 		mm.steps = msg.steps
 		mm.setRows(&mm.stepsTbl, len(msg.steps), func(i int) table.Row { return stepRow(msg.steps[i]) })
+		if cmd := mm.reveal.StartTable("sub", &mm.stepsTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case configMsg:
 		// Ignore a result from a superseded declared/effective toggle.
@@ -597,12 +626,18 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.configErr = msg.err
 		mm.configRows = msg.rows
 		mm.setRows(&mm.configTbl, len(msg.rows), func(i int) table.Row { return configTableRow(msg.rows[i]) })
+		if cmd := mm.reveal.StartTable("sub", &mm.configTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case hdfsMsg:
 		mm.hdfsLoading = false
 		mm.hdfsErr = msg.err
 		mm.hdfsStatus = msg.status
 		mm.setRows(&mm.hdfsTbl, len(msg.status.DataNodes), func(i int) table.Row { return hdfsRow(msg.status.DataNodes[i]) })
+		if cmd := mm.reveal.StartTable("sub", &mm.hdfsTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case descMsg:
 		// Ignore a stale describe if the view was closed or moved to another
@@ -634,12 +669,18 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.yarnApps = msg.apps
 		mm.yarnMetrics = msg.metrics
 		mm.setRows(&mm.yarnTbl, len(msg.apps), func(i int) table.Row { return yarnRow(msg.apps[i]) })
+		if cmd := mm.reveal.StartTable("sub", &mm.yarnTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case hbaseMsg:
 		mm.hbaseLoading = false
 		mm.hbaseErr = msg.err
 		mm.hbaseTables = msg.tables
 		mm.setRows(&mm.hbaseTbl, len(msg.tables), func(i int) table.Row { return hbaseRow(msg.tables[i]) })
+		if cmd := mm.reveal.StartTable("sub", &mm.hbaseTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case oozieMsg:
 		mm.oozieLoading = false
@@ -647,6 +688,9 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mm.oozieWF = msg.workflows
 		mm.oozieCoord = msg.coords
 		mm.setOozieRows()
+		if cmd := mm.reveal.StartTable("sub", &mm.oozieTbl, false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	case hbaseCountMsg:
 		mm.hbaseCounting = false
@@ -680,10 +724,45 @@ func (mm *m) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, mm.handlePaste(msg))
 
 	case tea.KeyPressMsg:
+		mm.reveal.Stop()
 		cmds = append(cmds, mm.handleKey(msg)...)
 	}
 
+	if mm.emrAnyLoading() {
+		if cmd := mm.shimmer.Start(false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	} else if mm.shimmer.Active {
+		mm.shimmer.Stop()
+	}
+
 	return mm, tea.Batch(cmds...)
+}
+
+func (mm *m) emrAnyLoading() bool {
+	return mm.loading || mm.stepsLoading || mm.configLoading || mm.hdfsLoading ||
+		mm.yarnLoading || mm.hbaseLoading || mm.oozieLoading
+}
+
+func (mm *m) startActiveReveal() tea.Cmd {
+	switch {
+	case mm.stepsActive:
+		return mm.reveal.StartTable("sub", &mm.stepsTbl, false)
+	case mm.configActive:
+		return mm.reveal.StartTable("sub", &mm.configTbl, false)
+	case mm.hdfsActive:
+		return mm.reveal.StartTable("sub", &mm.hdfsTbl, false)
+	case mm.yarnActive:
+		return mm.reveal.StartTable("sub", &mm.yarnTbl, false)
+	case mm.hbaseActive:
+		return mm.reveal.StartTable("sub", &mm.hbaseTbl, false)
+	case mm.oozieActive:
+		return mm.reveal.StartTable("sub", &mm.oozieTbl, false)
+	case mm.findingsActive:
+		return mm.reveal.StartTable("sub", &mm.findingsTbl, false)
+	default:
+		return mm.reveal.StartTable("main", &mm.tbl, false)
+	}
 }
 
 func (mm *m) handleKey(msg tea.KeyPressMsg) []tea.Cmd {

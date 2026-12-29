@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -79,7 +80,9 @@ quota (reported on stderr) and never aborts the run.`,
 			fmt.Println()
 			return nil
 		}
-		if err := quotas.Render(os.Stdout, rows, outputFormat, noHeader); err != nil {
+		if err := renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return quotas.Render(w, rows, outputFormat, noHeader)
+		}); err != nil {
 			return fmt.Errorf("rendering report: %w", err)
 		}
 		if hidden > 0 && strings.EqualFold(outputFormat, "table") {

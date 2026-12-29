@@ -157,6 +157,8 @@ type Model struct {
 
 	// VPC list (stateVPCList)
 	vpcTable   table.Model
+	shimmer    ui.Shimmer
+	reveal     ui.TableReveal
 	allVPCRows []table.Row
 	// vpcRowText[i] is allVPCRows[i] joined and lower-cased once, so the
 	// search filter doesn't re-lowercase every cell on every keystroke.
@@ -985,7 +987,7 @@ func (m *Model) enterVPC(vpc VPCInfo) tea.Cmd {
 // ---------------------------------------------------------------------------
 
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(m.loadVPCs(), m.spinner.Tick)
+	return tea.Batch(m.loadVPCs(), m.spinner.Tick, m.shimmer.Start(false))
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1004,6 +1006,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.restyleForTheme()
 		case tea.KeyPressMsg:
+			m.reveal.Stop()
 			if msg.String() == "esc" && !m.settings.EditMode() {
 				m.showSettings = false
 			}
@@ -1033,6 +1036,33 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner, cmd = m.spinner.Update(msg)
 		cmds = append(cmds, cmd)
 
+	case ui.ShimmerTick:
+		if !m.vpcNeedsShimmer() {
+			m.shimmer.Stop()
+		} else if cmd := m.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := m.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if m.vpcNeedsShimmer() {
+			if cmd := m.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if m.state == stateResourceBrowser && len(m.resourceTable.Rows()) > 0 {
+			if cmd := m.reveal.StartTable("resources", &m.resourceTable, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if len(m.vpcTable.Rows()) > 0 {
+			if cmd := m.reveal.StartTable("vpcs", &m.vpcTable, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+
 	case regionsDiscoveredMsg:
 		m.scanning = true
 		m.scanTotal = len(msg.regions)
@@ -1054,6 +1084,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, tea.Batch(scanCmds...))
 
 	case regionScannedMsg:
+		prevRows := len(m.vpcTable.Rows())
 		m.scanDone++
 		if msg.err != nil {
 			m.scanFailed++
@@ -1069,6 +1100,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loading = false
 			m.scanning = false
 		}
+		if prevRows == 0 && len(m.vpcTable.Rows()) > 0 {
+			if cmd := m.reveal.StartTable("vpcs", &m.vpcTable, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if len(m.vpcTable.Rows()) > prevRows {
+			if cmd := m.reveal.StartTableFrom("vpcs", &m.vpcTable, prevRows, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 
 	case resourcesLoadedMsg:
 		if m.staleVPCMsg(msg.vpcID) {
@@ -1081,6 +1121,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resourceMaps[msg.rt] = msg.maps
 			if msg.rt == m.activeResource {
 				m.rebuildResourceTable()
+				if cmd := m.reveal.StartTable("resources", &m.resourceTable, false); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 				// A pending Enter jump only completes once we know the type has
 				// resources; an empty type keeps control in the category pane
 				// (#298). An error leaves the flag for the next attempt.
@@ -1238,10 +1281,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.handlePaste(msg))
 
 	case tea.KeyPressMsg:
-		return m.handleKey(msg)
+		m.reveal.Stop()
+		model, cmd := m.handleKey(msg)
+		if m.vpcNeedsShimmer() {
+			if sc := m.shimmer.Start(false); sc != nil {
+				cmd = tea.Batch(cmd, sc)
+			}
+		} else if m.shimmer.Active {
+			m.shimmer.Stop()
+		}
+		return model, cmd
+	}
+
+	if m.vpcNeedsShimmer() {
+		if sc := m.shimmer.Start(false); sc != nil {
+			cmds = append(cmds, sc)
+		}
+	} else if m.shimmer.Active {
+		m.shimmer.Stop()
 	}
 
 	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) vpcNeedsShimmer() bool {
+	return (m.loading && len(m.allVPCs) == 0) || m.resourceLoading
 }
 
 // scrollKeys applies the shared overlay scrolling keys to vp, reporting
@@ -2048,17 +2112,17 @@ func (m *Model) viewVPCListState() string {
 		header = lipgloss.JoinHorizontal(lipgloss.Center, header, "  ", ind)
 	}
 
-	tableView := m.vpcTable.View()
-	// Before the first results arrive the table is empty; show a spinner (or a
-	// clear empty-state once the scan finished) instead of a blank pane, padded
-	// to the table's height so the layout doesn't jump when rows land.
+	tableView := m.reveal.RenderTableView(&m.vpcTable, "vpcs", m.shimmer.Step)
+	// Before the first results arrive the table is empty; show the active
+	// loading animation (or a clear empty-state once the scan finished) instead
+	// of a blank pane, padded to the table's height so the layout doesn't jump.
 	if len(m.allVPCs) == 0 {
 		var body string
 		switch {
 		case m.loading && m.scanning:
-			body = m.spinner.View() + "  Scanning regions…"
+			body = ui.LoadingBody(m.spinner.View()+"  Scanning regions…", max(10, m.width-8), max(3, m.vpcTable.Height()), m.shimmer.Step, false, nil)
 		case m.loading:
-			body = m.spinner.View() + "  Loading VPCs…"
+			body = ui.LoadingBody(m.spinner.View()+"  Loading VPCs…", max(10, m.width-8), max(3, m.vpcTable.Height()), m.shimmer.Step, false, nil)
 		default:
 			where := m.region
 			if m.allRegions || where == "" {
@@ -2252,7 +2316,7 @@ func (m *Model) viewResourcePanel(height int) string {
 	var body string
 	switch {
 	case m.resourceLoading:
-		body = m.spinner.View() + "  Loading " + rtLabel(m.activeResource) + "…"
+		body = ui.LoadingBody(m.spinner.View()+"  Loading "+rtLabel(m.activeResource)+"…", max(10, rightWidth-6), max(4, m.resourceTable.Height()), m.shimmer.Step, false, nil)
 	case m.resourceErr != nil:
 		body = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorError())).
 			Render("Error: " + m.resourceErr.Error())
@@ -2260,7 +2324,7 @@ func (m *Model) viewResourcePanel(height int) string {
 		body = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted())).
 			Render("No " + rtLabel(m.activeResource) + " found in this VPC.")
 	default:
-		body = m.resourceTable.View()
+		body = m.reveal.RenderTableView(&m.resourceTable, "resources", m.shimmer.Step)
 		if m.resourceFilterVisible() {
 			muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted()))
 			count := fmt.Sprintf("  ·  %d/%d match",

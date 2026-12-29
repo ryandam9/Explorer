@@ -264,6 +264,7 @@ func getActiveTheme() int {
 func InitFromConfig(ui config.UIConfig) {
 	SetPaintBackground(ui.PaintBackground)
 	SetNerdFont(ui.NerdFont)
+	SetReducedMotion(ui.ReducedMotion)
 	SetAnimationStyle(ui.Animation)
 	// Apply per-theme color overrides from config before setting active theme.
 	// Role keys are matched case-insensitively because viper lower-cases all

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -218,7 +219,9 @@ func renderAuditFindings(fs []findings.Finding) error {
 		fmt.Println("No findings.")
 		return nil
 	}
-	return findings.Render(os.Stdout, fs, outputFormat, noHeader)
+	return renderCLITable(nil, outputFormat, noHeader, func(w io.Writer) error {
+		return findings.Render(w, fs, outputFormat, noHeader)
+	})
 }
 
 // dropIgnored wraps the chunk stream, removing suppressed findings before the

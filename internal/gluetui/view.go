@@ -202,14 +202,15 @@ func (mm *m) renderTable() string {
 
 	switch {
 	case mm.loading:
-		b.WriteString(fmt.Sprintf("\n  %s Loading Glue resources…", mm.spinner.View()))
+		mm.fitTable(&mm.tbl, 2, 0)
+		b.WriteString(ui.LoadingPanel(tabNames[mm.tab], fmt.Sprintf("%s Loading Glue resources…", mm.spinner.View()), mm.width, max(3, lipgloss.Height(mm.tbl.View())), mm.shimmer.Step, true, false, nil))
 	case len(mm.view) == 0:
 		b.WriteString("\n  No " + strings.ToLower(tabNames[mm.tab]) + " found in scope.")
 	default:
 		// fitTable accounts for the tab bar (1) and filter line (1) above; the
 		// row position and hidden-column marker sit in the panel's bottom border.
 		mm.fitTable(&mm.tbl, 2, 0)
-		b.WriteString(ui.TablePanel(&mm.tbl, true, fmt.Sprintf("%s (%d)", tabNames[mm.tab], len(mm.view))))
+		b.WriteString(mm.reveal.RenderTablePanel(&mm.tbl, "main", true, fmt.Sprintf("%s (%d)", tabNames[mm.tab], len(mm.view)), mm.shimmer.Step))
 	}
 	return b.String()
 }
@@ -220,7 +221,8 @@ func (mm *m) renderRuns() string {
 
 	switch {
 	case mm.runsLoading:
-		return head + fmt.Sprintf("\n\n  %s Loading run history…", mm.spinner.View())
+		mm.fitTable(&mm.runsTbl, 1, 0)
+		return head + "\n" + ui.LoadingPanel("Runs", fmt.Sprintf("%s Loading run history…", mm.spinner.View()), mm.width, max(3, lipgloss.Height(mm.runsTbl.View())), mm.shimmer.Step, true, false, nil)
 	case mm.runsErr != nil:
 		return head + "\n\n  " + lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorError())).
 			Render("Could not load runs: "+mm.runsErr.Error())
@@ -238,7 +240,7 @@ func (mm *m) renderRuns() string {
 
 		footStr := foot.String()
 		mm.fitTable(&mm.runsTbl, 1, lipgloss.Height(footStr))
-		return head + "\n" + ui.TablePanel(&mm.runsTbl, true, "Runs") + "\n" + footStr
+		return head + "\n" + mm.reveal.RenderTablePanel(&mm.runsTbl, "runs", true, "Runs", mm.shimmer.Step) + "\n" + footStr
 	}
 }
 
@@ -258,7 +260,7 @@ func (mm *m) renderFindings() string {
 
 	foot := mm.findingsFooter()
 	mm.fitTable(&mm.findingsTbl, lipgloss.Height(head), lipgloss.Height(foot))
-	return head + "\n" + ui.TablePanel(&mm.findingsTbl, true, "Findings") + "\n" + foot
+	return head + "\n" + mm.reveal.RenderTablePanel(&mm.findingsTbl, "findings", true, "Findings", mm.shimmer.Step) + "\n" + foot
 }
 
 // findingsFooter renders the selected finding's detail and suggested fix.

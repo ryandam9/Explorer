@@ -114,8 +114,10 @@ type Model struct {
 
 	overlay overlayKind
 
-	spin   spinner.Model
-	status string // transient status-bar message (copy/export results)
+	spin    spinner.Model
+	shimmer ui.Shimmer
+	reveal  ui.TableReveal
+	status  string // transient status-bar message (copy/export results)
 
 	debug debugpane.Model // "~" live activity overlay
 
@@ -155,7 +157,7 @@ func New(ctx context.Context, cfg aws.Config, regions []string, filter trail.Fil
 		limit = trail.DefaultLimit
 	}
 
-	return Model{
+	m := Model{
 		ctx:          ctx,
 		cfg:          cfg,
 		regions:      regions,
@@ -172,13 +174,15 @@ func New(ctx context.Context, cfg aws.Config, regions []string, filter trail.Fil
 		sortCol:      -1,
 		spin:         sp,
 	}
+	m.shimmer.Start(false)
+	return m
 }
 
 // PageTitle implements ui.Titled.
 func (m Model) PageTitle() string { return "CloudTrail" }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.spawnRegions(), m.waitRegion(), m.spin.Tick)
+	return tea.Batch(m.spawnRegions(), m.waitRegion(), m.spin.Tick, m.shimmer.TickCmd())
 }
 
 // spawnRegions launches one lookup goroutine per region (bounded by
@@ -254,7 +258,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
 
+	case ui.ShimmerTick:
+		if !m.loading || len(m.all) > 0 {
+			m.shimmer.Stop()
+			return m, nil
+		}
+		return m, m.shimmer.Advance(msg)
+
+	case ui.TableRevealTick:
+		return m, m.reveal.Advance(msg)
+
+	case ui.AnimationChangedMsg:
+		if m.loading && len(m.all) == 0 {
+			return m, m.shimmer.Start(false)
+		}
+		return m, m.reveal.StartTable("events", &m.tbl, false)
+
 	case regionMsg:
+		prevRows := len(m.tbl.Rows())
 		m.regionsDone++
 		if msg.err != nil {
 			m.regionErrs = append(m.regionErrs, msg.err)
@@ -264,10 +285,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.truncated = m.truncated || msg.truncated
 		}
 		m.rebuild()
-		return m, m.waitRegion() // drain the next region
+		var revealCmd tea.Cmd
+		if len(m.all) > 0 {
+			m.shimmer.Stop()
+		}
+		if prevRows == 0 && len(m.tbl.Rows()) > 0 {
+			revealCmd = m.reveal.StartTable("events", &m.tbl, false)
+		} else if len(m.tbl.Rows()) > prevRows {
+			revealCmd = m.reveal.StartTableFrom("events", &m.tbl, prevRows, false)
+		}
+		return m, tea.Batch(m.waitRegion(), revealCmd) // drain the next region
 
 	case streamDoneMsg:
 		m.loading = false
+		m.shimmer.Stop()
 		// Surface an error only when every region failed; a partial outage is
 		// shown as a note in the header instead (see headerView).
 		if len(m.all) == 0 && len(m.regionErrs) > 0 && len(m.regionErrs) == m.regionsTotal {
@@ -281,6 +312,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handlePaste(msg)
 
 	case tea.KeyPressMsg:
+		m.reveal.Stop()
 		return m.handleKey(msg)
 	}
 	return m, nil

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -120,7 +121,9 @@ var tagsKeysCmd = &cobra.Command{
 		}
 		keys, errs := client.TagKeys(ctx)
 		warnTagErrors(errs)
-		return tagstui.RenderStrings(os.Stdout, keys, "Tag key", outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return tagstui.RenderStrings(w, keys, "Tag key", outputFormat, noHeader)
+		})
 	},
 }
 
@@ -143,7 +146,9 @@ var tagsValuesCmd = &cobra.Command{
 		}
 		vals, errs := client.TagValues(ctx, tagsKey)
 		warnTagErrors(errs)
-		return tagstui.RenderStrings(os.Stdout, vals, "Value", outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return tagstui.RenderStrings(w, vals, "Value", outputFormat, noHeader)
+		})
 	},
 }
 
@@ -179,7 +184,9 @@ there is no "untagged" / negation filter.`,
 		}
 		res, errs := client.Resources(ctx, groups, types)
 		warnTagErrors(errs)
-		return tagstui.RenderResources(os.Stdout, res, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return tagstui.RenderResources(w, res, outputFormat, noHeader)
+		})
 	},
 }
 

@@ -158,7 +158,9 @@ the trail command for the zero-setup 90-day feed.`,
 			lipgloss.Println(warnStyle().Render("The query returned no rows."))
 			return nil
 		}
-		return renderLakeResult(os.Stdout, res, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return renderLakeResult(w, res, outputFormat, noHeader)
+		})
 	},
 }
 

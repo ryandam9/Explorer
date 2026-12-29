@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -128,7 +129,9 @@ var emrClustersCmd = &cobra.Command{
 			fmt.Fprintf(os.Stderr, "warning: %d cluster(s) could not be enriched (DescribeCluster denied/throttled); some columns are blank\n", inv.EnrichFailures)
 		}
 		clusters := emrtui.FilterClustersByState(inv.Clusters, emrClusterState)
-		return emrtui.RenderClusters(os.Stdout, clusters, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderClusters(w, clusters, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -159,7 +162,9 @@ var emrStepsCmd = &cobra.Command{
 			return fmt.Errorf("failed to get steps for cluster %q in %s: %w", args[0], region, err)
 		}
 		steps = emrtui.FilterStepsByStatus(steps, emrStepsStatus)
-		return emrtui.RenderSteps(os.Stdout, steps, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderSteps(w, steps, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -206,7 +211,9 @@ var emrInstancesCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("failed to get instances for cluster %q in %s: %w", args[0], region, err)
 		}
-		return emrtui.RenderInstances(os.Stdout, instances, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderInstances(w, instances, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -230,7 +237,9 @@ var emrAppsCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("failed to get applications for cluster %q in %s: %w", args[0], region, err)
 		}
-		return emrtui.RenderApps(os.Stdout, apps, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderApps(w, apps, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -379,7 +388,9 @@ on the cluster's primary node.
 		if err != nil {
 			return fmt.Errorf("failed to query YARN on cluster %q: %w", args[0], err)
 		}
-		return emrtui.RenderYARNApps(os.Stdout, apps, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderYARNApps(w, apps, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -427,7 +438,9 @@ NameNode's JMX endpoint on the cluster's primary node.
 		if err != nil {
 			return fmt.Errorf("failed to query HDFS on cluster %q: %w", args[0], err)
 		}
-		return emrtui.RenderHDFS(os.Stdout, status, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderHDFS(w, status, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -498,7 +511,9 @@ With --count <ns:table> it instead runs an exact, read-only full-table row scan
 		if err != nil {
 			return fmt.Errorf("failed to query HBase on cluster %q: %w", args[0], err)
 		}
-		return emrtui.RenderHBaseTables(os.Stdout, tables, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderHBaseTables(w, tables, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -549,9 +564,13 @@ on an EMR cluster, read from the Oozie REST API on the cluster's primary node.
 			return fmt.Errorf("failed to query Oozie on cluster %q: %w", args[0], err)
 		}
 		if emrOozieCoordinators {
-			return emrtui.RenderOozieCoordinators(os.Stdout, coords, outputFormat, noHeader)
+			return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+				return emrtui.RenderOozieCoordinators(w, coords, outputFormat, noHeader)
+			})
 		}
-		return emrtui.RenderOozieWorkflows(os.Stdout, workflows, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderOozieWorkflows(w, workflows, outputFormat, noHeader)
+		})
 	},
 }
 
@@ -601,7 +620,9 @@ Use --classification to scope to one file. For the interactive browser, press
 		if emrConfigClassification != "" {
 			rows = emrtui.FilterConfigRows(rows, emrConfigClassification)
 		}
-		return emrtui.RenderConfig(os.Stdout, rows, outputFormat, noHeader)
+		return renderCLITable(ctx, outputFormat, noHeader, func(w io.Writer) error {
+			return emrtui.RenderConfig(w, rows, outputFormat, noHeader)
+		})
 	},
 }
 

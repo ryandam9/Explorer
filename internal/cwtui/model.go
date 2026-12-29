@@ -127,6 +127,8 @@ type model struct {
 
 	// TUI Utilities
 	spinner  spinner.Model
+	shimmer  ui.Shimmer
+	reveal   ui.TableReveal
 	err      error
 	toast    string
 	toastExp time.Time
@@ -247,6 +249,7 @@ func (m *model) Init() tea.Cmd {
 	return tea.Batch(
 		m.spinner.Tick,
 		m.loadGroupsCmd(""),
+		m.shimmer.Start(false),
 	)
 }
 
@@ -284,6 +287,33 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		cmds = append(cmds, cmd)
+
+	case ui.ShimmerTick:
+		if !m.cwAnyLoading() {
+			m.shimmer.Stop()
+		} else if cmd := m.shimmer.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.TableRevealTick:
+		if cmd := m.reveal.Advance(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case ui.AnimationChangedMsg:
+		if m.cwAnyLoading() {
+			if cmd := m.shimmer.Start(false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if m.viewer.active && m.viewer.tableMode {
+			if cmd := m.reveal.StartTable("viewer", &m.viewer.table, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if m.eventsTableMode && len(m.events) > 0 {
+			if cmd := m.reveal.StartTable("events", &m.eventsTable, false); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 
 	case clearToastMsg:
 		m.toast = ""
@@ -339,6 +369,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.eventsTableMode {
 				m.buildEventsTable()
+				if cmd := m.reveal.StartTable("events", &m.eventsTable, false); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			}
 		}
 
@@ -382,6 +415,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handlePaste(msg, &cmds)
 
 	case tea.KeyPressMsg:
+		m.reveal.Stop()
 		// Error screen: Enter/Esc clears the error and retries, q quits.
 		if m.err != nil {
 			switch msg.String() {
@@ -632,7 +666,19 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	if m.cwAnyLoading() {
+		if cmd := m.shimmer.Start(false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	} else if m.shimmer.Active {
+		m.shimmer.Stop()
+	}
+
 	return m, tea.Batch(cmds...)
+}
+
+func (m *model) cwAnyLoading() bool {
+	return m.groupsLoading || m.streamsLoading || m.eventsLoading || m.viewer.loading || m.streamMatch.loading
 }
 
 func (m *model) cycleFocus(forward bool) {
@@ -1327,7 +1373,7 @@ func (m *model) renderSidebar(width int) string {
 	b.WriteString("\n")
 
 	if m.groupsLoading {
-		b.WriteString(fmt.Sprintf("  %s Loading log groups…\n", m.spinner.View()))
+		b.WriteString(ui.LoadingBody(fmt.Sprintf("%s Loading log groups…", m.spinner.View()), max(8, width-4), max(3, m.height-10), m.shimmer.Step, false, nil) + "\n")
 	} else if len(m.filteredGroups) == 0 {
 		b.WriteString("  No log groups found.\n")
 	} else {
@@ -1421,7 +1467,7 @@ func (m *model) renderStreamsPanel(width int) string {
 	b.WriteString("\n")
 
 	if m.streamsLoading {
-		b.WriteString(fmt.Sprintf("  %s Loading log streams…\n", m.spinner.View()))
+		b.WriteString(ui.LoadingBody(fmt.Sprintf("%s Loading log streams…", m.spinner.View()), max(10, width-4), max(3, m.height-10), m.shimmer.Step, false, nil) + "\n")
 	} else if len(m.filteredStreams) == 0 {
 		b.WriteString("  No log streams found.\n")
 	} else {
@@ -1519,7 +1565,7 @@ func (m *model) renderEventsPanel(width int) string {
 	b.WriteString("\n")
 
 	if m.eventsLoading {
-		b.WriteString(fmt.Sprintf("  %s Filtering and loading log events…\n", m.spinner.View()))
+		b.WriteString(ui.LoadingBody(fmt.Sprintf("%s Filtering and loading log events…", m.spinner.View()), max(10, width-4), max(4, m.height-12), m.shimmer.Step, false, nil) + "\n")
 	} else if len(m.events) == 0 && m.eventSearchActive {
 		b.WriteString("  Type pattern(s) — ; separates OR'd patterns — and press Enter.\n")
 		b.WriteString("  An empty pattern browses every stream's events; Esc backs out.\n")
@@ -1539,7 +1585,7 @@ func (m *model) renderEventsPanel(width int) string {
 		}
 		m.eventsTable.SetWidth(width - 2)
 		m.eventsTable.SetHeight(tableH)
-		b.WriteString(m.eventsTable.View() + "\n")
+		b.WriteString(m.reveal.RenderTableView(&m.eventsTable, "events", m.shimmer.Step) + "\n")
 		b.WriteString(" " + ui.TableScrollIndicator(&m.eventsTable))
 	} else {
 		visibleHeight := m.height - 8
