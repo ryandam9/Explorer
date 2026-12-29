@@ -607,6 +607,7 @@ func (m Model) helpOverlay() string {
 		{"</> or ,/.", "Scroll columns when the table is wider than the screen"},
 		{"y", "Copy the selected service and usage type (or the whole detail panel when it's open)"},
 		{"C", "Export the current view to CSV under ~/.aws_explorer/exports/"},
+		{"Ctrl+G", "Cycle loading & reveal animation style (aurora / beam / slide / subtle / off)"},
 		{"~", "Debug: live view of what the tool is doing"},
 		{"i", "About this page (what it does)"},
 		{"?", "Toggle this help"},

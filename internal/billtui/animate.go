@@ -80,12 +80,16 @@ func (a revealAnim) progress() float64 {
 
 func (a *revealAnim) start(kind revealKind, frames int, fromTotal, toTotal float64, viewportRows int, prevAmounts map[string]float64, reduced bool, target animTarget) tea.Cmd {
 	a.id++
-	if reduced || frames <= 0 {
+	style := ui.ActiveAnimationStyle()
+	if reduced || style == ui.AnimOff || frames <= 0 {
 		a.kind = revealNone
 		a.frame = 0
 		a.totalFrames = 0
 		a.prevAmounts = nil
 		return nil
+	}
+	if style == ui.AnimSubtle && frames > 10 {
+		frames = 10
 	}
 	a.kind = kind
 	a.frame = 1
@@ -132,7 +136,8 @@ type shimmerAnim struct {
 }
 
 func (s *shimmerAnim) start(reduced bool) tea.Cmd {
-	if reduced {
+	style := ui.ActiveAnimationStyle()
+	if reduced || style == ui.AnimOff || style == ui.AnimSubtle {
 		s.stop()
 		return nil
 	}
@@ -268,11 +273,12 @@ func (m Model) formatRevealCell(row, col, width int, value string) string {
 	}
 
 	rp := rowProgress(row, m.reveal.viewportRows, t)
+	style := ui.ActiveAnimationStyle()
 	if rp <= 0 {
-		// On initial load, unresolved rows below the reveal curtain show a soft
-		// receding shimmer bar so the skeleton visibly melts into real data.
-		if m.reveal.kind == revealInitial && !isSelected {
-			return shimmerStub(col, width, row, m.shimmer.step)
+		// In Slide mode on initial load, unresolved rows below the reveal
+		// curtain show a sleek thin bar so the skeleton melts into real data.
+		if style == ui.AnimSlide && m.reveal.kind == revealInitial && !isSelected {
+			return ui.ShimmerCellStub(col, width, row, m.shimmer.step)
 		}
 		return ""
 	}
@@ -301,20 +307,33 @@ func (m Model) formatRevealCell(row, col, width int, value string) string {
 		}
 	}
 
+	if style == ui.AnimSlide && col == 1 && !isSelected && width > 3 {
+		shift := int(math.Round((1 - eased) * 2))
+		if shift > 0 {
+			display = strings.Repeat(" ", shift) + display
+		}
+	}
 	display = runewidth.Truncate(display, width, "…")
-	if isSelected || rp >= 0.92 {
+	if isSelected || rp >= 0.95 {
 		return display
 	}
 
-	// Subtle brightness ramp: muted → accent shimmer on amounts → normal text.
-	if rp < 0.35 {
-		return ui.MutedStyle().Render(display)
-	}
+	// True-color opacity fade from the theme's canvas base into crisp text,
+	// with a gentle accent crest on cost columns as numbers lock in.
+	baseHex := ui.FadeBaseColor()
+	targetHex := ui.ColorTableText()
 	isCostCol := (m.summary && (col == 2 || col == 3)) || (!m.summary && col == 5)
-	if isCostCol && rp < 0.85 {
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent())).Render(display)
+	var hex string
+	if isCostCol && (style == ui.AnimAurora || style == ui.AnimSlide) && rp < 0.85 {
+		if rp < 0.45 {
+			hex = ui.BlendHex(baseHex, ui.ColorAccent(), eased/easeOutCubic(0.45))
+		} else {
+			hex = ui.BlendHex(ui.ColorAccent(), targetHex, (rp-0.45)/0.40)
+		}
+	} else {
+		hex = ui.BlendHex(baseHex, targetHex, eased)
 	}
-	return display
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(display)
 }
 
 // formatRefreshCell keeps unchanged rows steady on refresh while smoothly
@@ -373,170 +392,30 @@ func deltaPulseStyle(delta float64) lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(lipgloss.Color(color))
 }
 
-// shimmerStub renders a short muted placeholder bar for a cell waiting for the
-// reveal curtain to reach its row.
-func shimmerStub(col, width, row, step int) string {
-	if width <= 1 {
-		return ""
-	}
-	// Deterministic varied lengths per row/column so the skeleton reads like
-	// real tabular rows rather than uniform solid blocks.
-	barLen := width / 2
-	switch col {
-	case 0:
-		barLen = min(2, width)
-	case 1:
-		barLen = min(width-1, 10+(row*7)%max(1, min(14, width-10)))
-	case 2:
-		barLen = min(width-1, 8+(row*11)%max(1, min(16, width-8)))
-	default:
-		barLen = min(width-1, 5+(row*3)%max(1, min(5, width-5)))
-	}
-	if barLen < 1 {
-		barLen = 1
-	}
-	wave := (row + step) % 6
-	ch := "░"
-	if wave == 0 || wave == 1 {
-		ch = "▒"
-	}
-	return ui.MutedStyle().Render(strings.Repeat(ch, barLen))
-}
-
-// renderScannerBar draws an indeterminate ping-pong wave bar of exact width w.
+// renderScannerBar delegates to the shared true-color scanner beam.
 func renderScannerBar(w, step int, reduced bool) string {
-	if w <= 0 {
-		return ""
-	}
-	muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted()))
-	if reduced || w < 6 {
-		return muted.Render(strings.Repeat("─", w))
-	}
-	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent()))
-	heading := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorHeading()))
-
-	win := max(4, min(10, w/4))
-	span := w - win
-	if span <= 0 {
-		return accent.Render(strings.Repeat("━", w))
-	}
-	ph := step % (2 * span)
-	pos := ph
-	if pos > span {
-		pos = 2*span - pos
-	}
-
-	var b strings.Builder
-	if pos > 0 {
-		b.WriteString(muted.Render(strings.Repeat("░", pos)))
-	}
-	// Soft edges flanking a bright core for a smooth glide across columns.
-	core := max(1, win-2)
-	b.WriteString(accent.Render("▒"))
-	b.WriteString(heading.Render(strings.Repeat("▓", core)))
-	if win >= 2 {
-		b.WriteString(accent.Render("▒"))
-	}
-	if tail := w - pos - win; tail > 0 {
-		b.WriteString(muted.Render(strings.Repeat("░", tail)))
-	}
-	return b.String()
+	return ui.ScannerBar(w, step, reduced)
 }
 
-// renderFetchingPanel renders a smoothly shimmering loading skeleton inside
-// the exact same ui.Box frame as the bill table, so the box never shifts size
-// when Cost Explorer responds.
+// renderSkeletonRow delegates to the shared sleek true-color skeleton row.
+func renderSkeletonRow(row, maxW int, colWidths []int, step int) string {
+	return ui.SkeletonRow(row, maxW, colWidths, step)
+}
+
+// renderFetchingPanel renders the loading panel inside the exact same ui.Box
+// frame as the bill table using the active true-color animation style.
 func (m Model) renderFetchingPanel(title string) string {
 	panelW := max(8, m.width)
-	// Match ui.TablePanel's exact inner height (headers + viewport) so the
-	// frame never shifts when Cost Explorer responds.
 	bodyH := max(3, lipgloss.Height(m.tbl.View()))
 	innerW := max(4, panelW-4)
 
 	muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted()))
 	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent()))
-
 	statusLine := m.spin.View() + " " + accent.Render("Fetching bill from Cost Explorer…")
-	if m.reducedMotion {
+	if m.reducedMotion || ui.ActiveAnimationStyle() == ui.AnimOff {
 		statusLine = muted.Render("… Fetching bill from Cost Explorer…")
 	}
 
-	lines := make([]string, 0, bodyH)
-	lines = append(lines, statusLine)
-	if bodyH >= 2 {
-		barW := min(innerW, 38)
-		lines = append(lines, renderScannerBar(barW, m.shimmer.step, m.reducedMotion))
-	}
-	if bodyH >= 3 {
-		lines = append(lines, "")
-	}
-	if bodyH >= 4 && !m.reducedMotion {
-		// Dimmed skeleton rows with a sweeping diagonal shimmer wave.
-		colWidths := []int{3, min(22, max(6, innerW/4)), min(24, max(6, innerW/3)), 8, 8}
-		for r := 0; len(lines) < bodyH; r++ {
-			lines = append(lines, renderSkeletonRow(r, innerW, colWidths, m.shimmer.step))
-		}
-	}
-
-	return ui.Box{
-		Title:       title,
-		Info:        []string{"loading"},
-		Focused:     true,
-		Width:       panelW,
-		Height:      bodyH,
-		BorderColor: ui.ColorBorderFocus(),
-	}.Render(strings.Join(lines, "\n"))
-}
-
-// renderSkeletonRow renders one shimmering placeholder row with a diagonal
-// brightness wave that advances smoothly with step.
-func renderSkeletonRow(row, maxW int, colWidths []int, step int) string {
-	muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted()))
-	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent()))
-
-	var b strings.Builder
-	used := 0
-	for c, cw := range colWidths {
-		if used >= maxW {
-			break
-		}
-		gap := 2
-		if c == 0 {
-			gap = 0
-		}
-		if used+gap >= maxW {
-			break
-		}
-		if gap > 0 {
-			b.WriteString(strings.Repeat(" ", gap))
-			used += gap
-		}
-		avail := min(cw, maxW-used)
-		if avail <= 0 {
-			break
-		}
-		// Vary bar fill per row so skeleton lines look organic.
-		fill := avail
-		if c > 0 && avail > 4 {
-			fill = max(4, avail-((row*5+c*3)%(avail/2+1)))
-		}
-		// Diagonal shimmer crest sweeping smoothly across rows and columns.
-		dist := (row*2 + c*3 - step) % 14
-		if dist < 0 {
-			dist += 14
-		}
-		switch {
-		case dist == 0 || dist == 1:
-			b.WriteString(accent.Render(strings.Repeat("▒", fill)))
-		case dist == 2 || dist == 13:
-			b.WriteString(muted.Render(strings.Repeat("▒", fill)))
-		default:
-			b.WriteString(muted.Render(strings.Repeat("░", fill)))
-		}
-		if pad := avail - fill; pad > 0 {
-			b.WriteString(strings.Repeat(" ", pad))
-		}
-		used += avail
-	}
-	return b.String()
+	colWidths := []int{3, min(22, max(6, innerW/4)), min(24, max(6, innerW/3)), 8, 8}
+	return ui.LoadingPanel(title, statusLine, panelW, bodyH, m.shimmer.step, true, m.reducedMotion, colWidths)
 }

@@ -187,4 +187,16 @@ func TestCSVAndArchiveRevealAndReducedMotion(t *testing.T) {
 	// Advancing a stale tick must be a no-op.
 	m.Update(ui.TableRevealTick{})
 	m.Update(ui.ShimmerTick{})
+
+	// AnimationChangedMsg previews the new style immediately on the active table.
+	m.cfg.UI.ReducedMotion = false
+	m.showArchive = false
+	m.state = stateObjectList
+	origAnim := ui.AnimationStyleName()
+	t.Cleanup(func() { ui.SetAnimationStyle(origAnim) })
+	ui.SetAnimationStyle("beam")
+	m.Update(ui.AnimationChangedMsg{Style: ui.AnimBeam})
+	if !m.tableReveal.ActiveFor("objects") {
+		t.Fatal("AnimationChangedMsg should immediately preview reveal on active object table")
+	}
 }

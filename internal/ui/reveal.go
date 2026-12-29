@@ -1,12 +1,14 @@
 package ui
 
 import (
+	"math"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/ryandam9/aws_explorer/internal/table"
 )
@@ -14,11 +16,12 @@ import (
 const (
 	// revealFrameInterval drives staggered table reveals at ~40fps.
 	revealFrameInterval = 25 * time.Millisecond
-	// shimmerFrameInterval drives loading shimmer waves at ~22fps while a
+	// shimmerFrameInterval drives loading animations at ~25fps while a
 	// network call is in flight.
-	shimmerFrameInterval = 45 * time.Millisecond
+	shimmerFrameInterval = 40 * time.Millisecond
 
 	defaultRevealFrames = 16 // ~400ms smooth waterfall settle
+	subtleRevealFrames  = 9  // ~225ms brisk fade-in
 )
 
 // TableRevealTick advances an active TableReveal transition. Stale IDs are
@@ -28,7 +31,7 @@ type TableRevealTick struct {
 	tag string
 }
 
-// ShimmerTick advances an active Shimmer loading wave.
+// ShimmerTick advances an active Shimmer loading animation.
 type ShimmerTick struct{ id int }
 
 // Shimmer tracks a continuous indeterminate loading phase that runs only while
@@ -39,10 +42,12 @@ type Shimmer struct {
 	Active bool
 }
 
-// Start activates the shimmer wave unless reduced motion is enabled. Calling
-// Start when already active is a no-op so overlapping loads don't stack ticks.
+// Start activates the loading wave unless reduced motion is enabled or the
+// active animation style needs no loading wave (subtle / off). Calling Start
+// when already active is a no-op so overlapping loads don't stack ticks.
 func (s *Shimmer) Start(reduced bool) tea.Cmd {
-	if reduced {
+	style := ActiveAnimationStyle()
+	if reduced || style == AnimOff || style == AnimSubtle {
 		s.Stop()
 		return nil
 	}
@@ -63,7 +68,7 @@ func (s Shimmer) TickCmd() tea.Cmd {
 	return s.nextCmd()
 }
 
-// Advance steps the shimmer phase if the tick matches the current generation.
+// Advance steps the loading phase if the tick matches the current generation.
 func (s *Shimmer) Advance(t ShimmerTick) tea.Cmd {
 	if !s.Active || t.id != s.id {
 		return nil
@@ -72,7 +77,7 @@ func (s *Shimmer) Advance(t ShimmerTick) tea.Cmd {
 	return s.nextCmd()
 }
 
-// Stop halts the shimmer and invalidates any in-flight tick.
+// Stop halts the loading wave and invalidates any in-flight tick.
 func (s *Shimmer) Stop() {
 	s.id++
 	s.Active = false
@@ -87,11 +92,12 @@ func (s Shimmer) nextCmd() tea.Cmd {
 
 // TableReveal manages a finite, ease-out staggered row reveal for any shared
 // table.Model. Underlying table rows are never mutated — the reveal only
-// transforms cell presentation during the ~400ms transition, and costs zero
-// CPU once settled.
+// transforms cell presentation during the ~225–400ms transition, and costs
+// zero CPU once settled.
 type TableReveal struct {
 	id            int
 	tag           string
+	style         AnimationStyle
 	frame         int
 	totalFrames   int
 	fromRow       int
@@ -121,18 +127,29 @@ func (r TableReveal) Progress() float64 {
 // Start begins a smooth staggered reveal across the currently visible viewport
 // rows [viewportStart, viewportStart+viewportRows).
 func (r *TableReveal) Start(tag string, viewportStart, viewportRows int, reduced bool) tea.Cmd {
-	return r.start(tag, 0, viewportStart, viewportRows, defaultRevealFrames, true, reduced)
+	style := ActiveAnimationStyle()
+	frames := defaultRevealFrames
+	if style == AnimSubtle {
+		frames = subtleRevealFrames
+	}
+	withStubs := style == AnimSlide
+	return r.start(tag, style, 0, viewportStart, viewportRows, frames, withStubs, reduced)
 }
 
 // StartFrom begins a staggered reveal affecting only rows at index >= fromRow
 // (used for paginated "load more" appends so already-visible rows stay steady).
 func (r *TableReveal) StartFrom(tag string, fromRow, viewportStart, viewportRows int, reduced bool) tea.Cmd {
-	return r.start(tag, fromRow, viewportStart, viewportRows, defaultRevealFrames, false, reduced)
+	style := ActiveAnimationStyle()
+	frames := defaultRevealFrames
+	if style == AnimSubtle {
+		frames = subtleRevealFrames
+	}
+	return r.start(tag, style, fromRow, viewportStart, viewportRows, frames, false, reduced)
 }
 
-func (r *TableReveal) start(tag string, fromRow, viewportStart, viewportRows, frames int, withStubs, reduced bool) tea.Cmd {
+func (r *TableReveal) start(tag string, style AnimationStyle, fromRow, viewportStart, viewportRows, frames int, withStubs, reduced bool) tea.Cmd {
 	r.id++
-	if reduced || frames <= 0 || viewportRows <= 0 {
+	if reduced || style == AnimOff || frames <= 0 || viewportRows <= 0 {
 		r.tag = ""
 		r.frame = 0
 		r.totalFrames = 0
@@ -145,6 +162,7 @@ func (r *TableReveal) start(tag string, fromRow, viewportStart, viewportRows, fr
 		fromRow = 0
 	}
 	r.tag = tag
+	r.style = style
 	r.frame = 1
 	r.totalFrames = frames
 	r.fromRow = fromRow
@@ -199,7 +217,7 @@ func (r TableReveal) RowProgress(row int) float64 {
 		return r.Progress()
 	}
 	rel := row - startIdx
-	const staggerSpan = 0.55
+	const staggerSpan = 0.52
 	const rowWindow = 1.0 - staggerSpan
 	start := staggerSpan * float64(rel) / float64(span-1)
 	p := (r.Progress() - start) / rowWindow
@@ -213,8 +231,9 @@ func (r TableReveal) RowProgress(row int) float64 {
 }
 
 // RenderTablePanel renders t in the standard TablePanel frame, applying the
-// smooth staggered reveal when active for tag. Existing FormatCell callbacks
-// are preserved and composed cleanly, and the cursor row always stays readable.
+// active animation style's true-color fade / glide transition when active for
+// tag. Existing FormatCell callbacks are preserved and composed cleanly, and
+// the cursor row always stays readable.
 func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, title string, shimmerStep int, info ...string) string {
 	if !r.ActiveFor(tag) || len(t.Rows()) == 0 {
 		return TablePanel(t, focused, title, info...)
@@ -222,8 +241,13 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 	tbl := *t
 	prevFmt := tbl.FormatCell
 	cursor := tbl.Cursor()
-	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent()))
-	muted := MutedStyle()
+	style := r.style
+	if style == "" {
+		style = ActiveAnimationStyle()
+	}
+	targetHex := ColorTableText()
+	accentHex := ColorAccent()
+	baseHex := FadeBaseColor()
 
 	tbl.FormatCell = func(row, col, width int, value string) string {
 		if prevFmt != nil {
@@ -233,7 +257,7 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 			return value
 		}
 		rp := r.RowProgress(row)
-		if rp >= 0.92 {
+		if rp >= 0.96 {
 			return value
 		}
 		if rp <= 0 {
@@ -242,14 +266,33 @@ func (r TableReveal) RenderTablePanel(t *table.Model, tag string, focused bool, 
 			}
 			return ""
 		}
+
+		eased := EaseOutCubic(rp)
 		plain := ansi.Strip(value)
-		if rp < 0.35 {
-			return muted.Render(plain)
+
+		// Slide mode adds a gentle 2-column horizontal glide on the primary
+		// column as the row fades in.
+		if style == AnimSlide && col == 1 && width > 3 {
+			shift := int(math.Round((1 - eased) * 2))
+			if shift > 0 {
+				plain = runewidth.Truncate(strings.Repeat(" ", shift)+plain, width, "…")
+			}
 		}
-		if col == 1 && rp < 0.72 {
-			return accent.Render(plain)
+
+		// True-color opacity fade from the theme's canvas base into text color.
+		// Aurora adds a soft leading-edge accent glow on the primary column
+		// before settling smoothly into crisp text.
+		var hex string
+		if style == AnimAurora && col == 1 && rp < 0.78 {
+			if rp < 0.40 {
+				hex = BlendHex(baseHex, accentHex, eased/EaseOutCubic(0.40))
+			} else {
+				hex = BlendHex(accentHex, targetHex, (rp-0.40)/0.38)
+			}
+		} else {
+			hex = BlendHex(baseHex, targetHex, eased)
 		}
-		return value
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(plain)
 	}
 	tbl.UpdateViewport()
 	return TablePanel(&tbl, focused, title, info...)
@@ -262,8 +305,8 @@ func ViewportStart(t *table.Model) int {
 	return max(0, t.Cursor()-t.CursorLine())
 }
 
-// ShimmerCellStub renders a compact muted placeholder bar for a cell waiting
-// for the reveal wave to reach its row.
+// ShimmerCellStub renders a sleek thin-line placeholder for a cell waiting for
+// the reveal curtain in Slide mode.
 func ShimmerCellStub(col, width, row, step int) string {
 	if width <= 1 {
 		return ""
@@ -280,126 +323,55 @@ func ShimmerCellStub(col, width, row, step int) string {
 	if barLen < 1 {
 		barLen = 1
 	}
-	ch := "░"
-	if (row+step)%6 <= 1 {
-		ch = "▒"
-	}
-	return MutedStyle().Render(strings.Repeat(ch, barLen))
+	wave := 0.5 + 0.5*math.Sin(float64(row)*0.8-float64(step)*0.35)
+	hex := BlendHex(ColorBorder(), ColorMuted(), 0.25+0.45*wave)
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(strings.Repeat("━", barLen))
 }
 
-// ScannerBar draws an indeterminate ping-pong glowing wave bar of exact width w.
+// ScannerBar draws a glowing progress wave of exact width w, matching the
+// active animation style (Gaussian true-color beam by default, static rule
+// under reduced motion or AnimOff).
 func ScannerBar(w, step int, reduced bool) string {
 	if w <= 0 {
 		return ""
 	}
-	muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorMuted()))
-	if reduced || w < 6 {
-		return muted.Render(strings.Repeat("─", w))
+	if reduced || w < 6 || ActiveAnimationStyle() == AnimOff {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(ColorBorder())).Render(strings.Repeat("─", w))
 	}
-	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent()))
-	heading := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorHeading()))
-
-	win := max(4, min(10, w/4))
-	span := w - win
-	if span <= 0 {
-		return accent.Render(strings.Repeat("━", w))
-	}
-	ph := step % (2 * span)
-	pos := ph
-	if pos > span {
-		pos = 2*span - pos
-	}
-
-	var b strings.Builder
-	if pos > 0 {
-		b.WriteString(muted.Render(strings.Repeat("░", pos)))
-	}
-	core := max(1, win-2)
-	b.WriteString(accent.Render("▒"))
-	b.WriteString(heading.Render(strings.Repeat("▓", core)))
-	if win >= 2 {
-		b.WriteString(accent.Render("▒"))
-	}
-	if tail := w - pos - win; tail > 0 {
-		b.WriteString(muted.Render(strings.Repeat("░", tail)))
-	}
-	return b.String()
+	return GlowingBeam(w, step)
 }
 
-// SkeletonRow renders one shimmering placeholder table row with a diagonal
-// accent wave advancing with step.
+// SkeletonRow renders one sleek true-color skeleton row with a diagonal sheen.
 func SkeletonRow(row, maxW int, colWidths []int, step int) string {
-	muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorMuted()))
-	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent()))
-
-	var b strings.Builder
-	used := 0
-	for c, cw := range colWidths {
-		if used >= maxW {
-			break
-		}
-		gap := 2
-		if c == 0 {
-			gap = 0
-		}
-		if used+gap >= maxW {
-			break
-		}
-		if gap > 0 {
-			b.WriteString(strings.Repeat(" ", gap))
-			used += gap
-		}
-		avail := min(cw, maxW-used)
-		if avail <= 0 {
-			break
-		}
-		fill := avail
-		if c > 0 && avail > 4 {
-			fill = max(4, avail-((row*5+c*3)%(avail/2+1)))
-		}
-		dist := (row*2 + c*3 - step) % 14
-		if dist < 0 {
-			dist += 14
-		}
-		switch {
-		case dist == 0 || dist == 1:
-			b.WriteString(accent.Render(strings.Repeat("▒", fill)))
-		case dist == 2 || dist == 13:
-			b.WriteString(muted.Render(strings.Repeat("▒", fill)))
-		default:
-			b.WriteString(muted.Render(strings.Repeat("░", fill)))
-		}
-		if pad := avail - fill; pad > 0 {
-			b.WriteString(strings.Repeat(" ", pad))
-		}
-		used += avail
-	}
-	return b.String()
+	return SilkSkeletonRow(row, maxW, colWidths, step)
 }
 
-// LoadingPanel renders a smoothly shimmering table loading skeleton inside the
-// standard Box frame so the panel keeps its exact dimensions before and after
-// data arrives.
+// LoadingPanel renders the table loading panel inside the standard Box frame
+// using the currently selected AnimationStyle (Aurora wave, Minimalist beam,
+// Sleek true-color skeleton, Subtle spinner, or static Off), preserving exact
+// panel dimensions so there is zero layout shift when data arrives.
 func LoadingPanel(title, headline string, width, bodyHeight, step int, focused, reduced bool, colWidths []int) string {
 	panelW := max(8, width)
 	bodyH := max(3, bodyHeight)
 	innerW := max(4, panelW-4)
 
-	lines := make([]string, 0, bodyH)
-	lines = append(lines, ansi.Truncate(headline, innerW, "…"))
-	if bodyH >= 2 {
-		lines = append(lines, ScannerBar(min(innerW, 38), step, reduced))
+	style := ActiveAnimationStyle()
+	if reduced {
+		style = AnimOff
 	}
-	if bodyH >= 3 {
-		lines = append(lines, "")
-	}
-	if bodyH >= 4 && !reduced {
-		if len(colWidths) == 0 {
-			colWidths = []int{3, min(28, max(8, innerW/3)), 12, 16}
-		}
-		for r := 0; len(lines) < bodyH; r++ {
-			lines = append(lines, SkeletonRow(r, innerW, colWidths, step))
-		}
+
+	var body string
+	switch style {
+	case AnimAurora:
+		body = renderAuroraLoadingBody(headline, innerW, bodyH, step)
+	case AnimBeam:
+		body = renderBeamLoadingBody(headline, innerW, bodyH, step)
+	case AnimSlide:
+		body = renderSlideLoadingBody(headline, innerW, bodyH, step, colWidths)
+	case AnimSubtle, AnimOff:
+		body = renderCenteredCaption(headline, innerW, bodyH)
+	default:
+		body = renderAuroraLoadingBody(headline, innerW, bodyH, step)
 	}
 
 	bc := ColorTableBorder()
@@ -413,5 +385,83 @@ func LoadingPanel(title, headline string, width, bodyHeight, step int, focused, 
 		Width:       panelW,
 		Height:      bodyH,
 		BorderColor: bc,
-	}.Render(strings.Join(lines, "\n"))
+	}.Render(body)
+}
+
+func centerLine(s string, width int) string {
+	s = ansi.Truncate(s, width, "…")
+	w := ansi.StringWidth(s)
+	if w >= width {
+		return s
+	}
+	return strings.Repeat(" ", (width-w)/2) + s
+}
+
+func padCenteredBlock(block []string, bodyH int) string {
+	if len(block) >= bodyH {
+		return strings.Join(block[:bodyH], "\n")
+	}
+	topPad := (bodyH - len(block)) / 2
+	lines := make([]string, 0, bodyH)
+	for i := 0; i < topPad; i++ {
+		lines = append(lines, "")
+	}
+	lines = append(lines, block...)
+	for len(lines) < bodyH {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderAuroraLoadingBody(headline string, innerW, bodyH, step int) string {
+	waveW := min(innerW, 44)
+	var block []string
+	if bodyH >= 4 && waveW >= 6 {
+		for _, line := range AuroraWave(waveW, step) {
+			block = append(block, centerLine(line, innerW))
+		}
+		block = append(block, "")
+		block = append(block, centerLine(headline, innerW))
+	} else if bodyH >= 3 && waveW >= 6 {
+		wave := AuroraWave(waveW, step)
+		block = append(block, centerLine(wave[0], innerW))
+		block = append(block, centerLine(headline, innerW))
+	} else {
+		block = append(block, centerLine(headline, innerW))
+	}
+	return padCenteredBlock(block, bodyH)
+}
+
+func renderBeamLoadingBody(headline string, innerW, bodyH, step int) string {
+	if bodyH < 3 {
+		return padCenteredBlock([]string{centerLine(headline, innerW)}, bodyH)
+	}
+	// Razor-thin true-color beam along the top rule + quiet centered caption.
+	beam := GlowingBeam(innerW, step)
+	rest := padCenteredBlock([]string{centerLine(headline, innerW)}, bodyH-1)
+	return beam + "\n" + rest
+}
+
+func renderSlideLoadingBody(headline string, innerW, bodyH, step int, colWidths []int) string {
+	lines := make([]string, 0, bodyH)
+	lines = append(lines, ansi.Truncate(headline, innerW, "…"))
+	if bodyH >= 2 {
+		lines = append(lines, GlowingBeam(min(innerW, 44), step))
+	}
+	if bodyH >= 3 {
+		lines = append(lines, "")
+	}
+	if bodyH >= 4 {
+		if len(colWidths) == 0 {
+			colWidths = []int{3, min(28, max(8, innerW/3)), 12, 16}
+		}
+		for r := 0; len(lines) < bodyH; r++ {
+			lines = append(lines, SilkSkeletonRow(r, innerW, colWidths, step))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderCenteredCaption(headline string, innerW, bodyH int) string {
+	return padCenteredBlock([]string{centerLine(headline, innerW)}, bodyH)
 }

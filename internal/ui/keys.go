@@ -21,6 +21,9 @@ const (
 	// (WithWindowTitle), not by the individual TUIs, and is a control chord so
 	// it never collides with typing in a filter or a screen's letter keys.
 	KeyAppearance = "ctrl+t"
+	// KeyAnimation cycles the live loading & table-reveal animation style
+	// (aurora → beam → slide → subtle → off) across any TUI via the shell.
+	KeyAnimation = "ctrl+g"
 )
 
 // HelpView renders a bordered, themed help overlay from a title and a block of

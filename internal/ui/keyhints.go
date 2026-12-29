@@ -97,9 +97,10 @@ func StatusBar(width int, left string, hints []KeyHint) string {
 	return statusBar(width, left, withAppHints(hints))
 }
 
-// withAppHints adds the app-wide shortcut the shell handles (ctrl+t, the
-// Appearance panel) just before the final hint, which RenderKeyHints always
-// keeps — so on a narrow terminal it is elided before the screen's own.
+// withAppHints adds the app-wide shortcuts the shell handles (ctrl+t for the
+// Appearance panel, ctrl+g to cycle animation style) just before the final
+// hint, which RenderKeyHints always keeps — so on a narrow terminal they are
+// elided before the screen's own hints.
 func withAppHints(hints []KeyHint) []KeyHint {
 	if !settingsConfigured() || len(hints) == 0 {
 		return hints
@@ -109,9 +110,9 @@ func withAppHints(hints []KeyHint) []KeyHint {
 			return hints
 		}
 	}
-	out := make([]KeyHint, 0, len(hints)+1)
+	out := make([]KeyHint, 0, len(hints)+2)
 	out = append(out, hints[:len(hints)-1]...)
-	out = append(out, H("^T", "theme"), hints[len(hints)-1])
+	out = append(out, H("^G", "anim"), H("^T", "theme"), hints[len(hints)-1])
 	return out
 }
 

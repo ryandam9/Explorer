@@ -195,7 +195,7 @@ func New(ctx context.Context, api billing.API, start, end time.Time, label strin
 			opt(&m)
 		}
 	}
-	if !m.reducedMotion {
+	if !m.reducedMotion && ui.ActiveAnimationStyle() != ui.AnimOff && ui.ActiveAnimationStyle() != ui.AnimSubtle {
 		m.shimmer = shimmerAnim{id: 1, active: true}
 	}
 	return m
@@ -282,6 +282,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			return m, m.reveal.advance(msg.id, animTargetMain)
 		}
+
+	case ui.AnimationChangedMsg:
+		if m.bill != nil && len(m.bill.Lines) > 0 {
+			return m, m.startSwitchReveal()
+		}
+		if m.fetching {
+			return m, m.shimmer.start(m.reducedMotion)
+		}
+		return m, nil
 
 	case billMsg:
 		m.fetching = false

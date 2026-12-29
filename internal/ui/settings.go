@@ -173,6 +173,7 @@ const (
 	topTheme      = iota // ‹ theme › — switches and applies live
 	topIcons             // Nerd Font glyphs ↔ plain symbols
 	topBackground        // painted canvas ↔ terminal background
+	topAnimation         // aurora / beam / slide / subtle / off
 	numTopRows
 )
 
@@ -409,6 +410,8 @@ func (s *SettingsModel) stepTopRow(dir int) {
 		SetNerdFont(!NerdFontEnabled())
 	case topBackground:
 		SetPaintBackground(!PaintBackgroundEnabled())
+	case topAnimation:
+		CycleAnimationStyle(dir)
 	}
 }
 
@@ -549,6 +552,10 @@ func (s SettingsModel) saveCmd() tea.Cmd {
 			Themes:          make(map[string]map[string]string, len(Themes)),
 			PaintBackground: PaintBackgroundEnabled(),
 			NerdFont:        NerdFontEnabled(),
+			Animation:       AnimationStyleName(),
+			ReducedMotion:   s.fullConfig.UI.ReducedMotion,
+			S3Layout:        s.fullConfig.UI.S3Layout,
+			DisableToasts:   s.fullConfig.UI.DisableToasts,
 		}
 		for _, t := range Themes {
 			colors := make(map[string]string, len(Roles))
@@ -767,6 +774,10 @@ func (s SettingsModel) View() string {
 	bgMark, bgSt := rowMark(topBackground)
 	add(bgMark, bgSt.Render(fmt.Sprintf("%-12s", "Background")), toggle(PaintBackgroundEnabled(), "painted", "terminal"),
 		"  ", renderSwatch(ColorCanvas()))
+	animMark, animSt := rowMark(topAnimation)
+	animChoice := padTo(accent.Render("‹ ")+text.Bold(true).Render(AnimationStyleName())+accent.Render(" ›"), nameW+4)
+	animPreview := s.renderAnimationSample()
+	add(animMark, animSt.Render(fmt.Sprintf("%-12s", "Animation")), animChoice, "  ", animPreview)
 
 	// ── Section tabs ──
 	var tabs []string
@@ -803,6 +814,8 @@ func (s SettingsModel) View() string {
 		lines = append(lines, padZone(s.renderIconsBank(iw), ctrlZoneRows)...)
 	case s.onTheme && s.topRow == topBackground:
 		lines = append(lines, padZone(s.renderBackgroundBank(iw), ctrlZoneRows)...)
+	case s.onTheme && s.topRow == topAnimation:
+		lines = append(lines, padZone(s.renderAnimationBank(iw), ctrlZoneRows)...)
 	case s.onTheme:
 		lines = append(lines, padZone(s.renderThemeBank(iw), ctrlZoneRows)...)
 	default:
@@ -1023,6 +1036,70 @@ func (s SettingsModel) renderBackgroundBank(iw int) []string {
 		muted.Render("  terminal: your terminal's own background shows through (the default)."),
 		muted.Render("  The canvas is a color role too — edit it under General."),
 		muted.Render("  ←/→ switch, applied instantly  ·  Ctrl+S saves"),
+	}
+}
+
+// renderAnimationSample shows a compact inline visual swatch for the active
+// animation style on the Animation selector row.
+func (s SettingsModel) renderAnimationSample() string {
+	switch ActiveAnimationStyle() {
+	case AnimAurora:
+		return AuroraWave(18, 5)[0]
+	case AnimBeam:
+		return GlowingBeam(18, 12)
+	case AnimSlide:
+		return SilkSkeletonRow(0, 18, []int{8, 8}, 6)
+	case AnimSubtle:
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(FadeColor(ColorText(), 0.72))).Render("⠋ brisk fade-in")
+	default:
+		return MutedStyle().Render("instant (no motion)")
+	}
+}
+
+// renderAnimationBank shows every selectable animation style and a live sample
+// of the selected style in the active theme's colors.
+func (s SettingsModel) renderAnimationBank(iw int) []string {
+	muted := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorMuted()))
+	accent := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent())).Bold(true)
+	text := lipgloss.NewStyle().Foreground(lipgloss.Color(ColorText()))
+
+	active := ActiveAnimationStyle()
+	var chips []string
+	var desc string
+	for _, spec := range AnimationStyles {
+		if spec.Style == active {
+			chips = append(chips, lipgloss.NewStyle().
+				Foreground(lipgloss.Color(ColorHighlightText())).
+				Background(lipgloss.Color(ColorHighlight())).
+				Bold(true).Render(" "+spec.Label+" "))
+			desc = spec.Desc
+		} else {
+			chips = append(chips, muted.Render(" "+spec.Label+" "))
+		}
+	}
+
+	sampleW := min(48, max(16, iw-6))
+	var preview string
+	switch active {
+	case AnimAurora:
+		preview = "  " + AuroraWave(sampleW, 6)[0]
+	case AnimBeam:
+		preview = "  " + GlowingBeam(sampleW, 14)
+	case AnimSlide:
+		preview = "  " + SilkSkeletonRow(1, sampleW, []int{3, 18, 10, 10}, 10)
+	case AnimSubtle:
+		preview = "  " + accent.Render("⠋") + " " + lipgloss.NewStyle().Foreground(lipgloss.Color(FadeColor(ColorText(), 0.65))).Render("Loading…") +
+			muted.Render("  →  ") + text.Render("crisp fade-in")
+	default:
+		preview = muted.Render("  Loading waves and row reveal transitions are turned off.")
+	}
+
+	return []string{
+		consoleRule(iw, "Animation"),
+		"  " + strings.Join(chips, " "),
+		preview,
+		text.Render("  " + desc),
+		muted.Render("  ←/→ switch style, applied instantly  ·  Ctrl+S saves"),
 	}
 }
 

@@ -102,6 +102,13 @@ func (s *shellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			s.settingsOpen = true
 			return s, nil
 		}
+		if m.String() == KeyAnimation {
+			next := CycleAnimationStyle(1)
+			mm, innerCmd := s.inner.Update(AnimationChangedMsg{Style: next})
+			s.inner = mm
+			toastCmd := s.showToast("Animation: " + string(next) + " — " + AnimationStyleDesc(next))
+			return s, tea.Batch(innerCmd, toastCmd)
+		}
 	case tea.MouseMsg:
 		if s.settingsOpen {
 			return s, nil

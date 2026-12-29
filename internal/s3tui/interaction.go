@@ -109,6 +109,26 @@ func (m *Model) renderTablePanel(tag string, tbl *table.Model, focused bool, tit
 func (m *Model) loadingTablePanel(title, label string, width, bodyHeight int, focused bool, cols []int) string {
 	return ui.LoadingPanel(title, m.loadingLine(label), width, bodyHeight, m.shimmer.Step, focused, m.reduced(), cols)
 }
+
+// previewAnimationStyle replays the active table's reveal immediately when the
+// user cycles animation styles with Ctrl+G, so the new effect is visible right
+// away without reloading from AWS.
+func (m *Model) previewAnimationStyle() tea.Cmd {
+	switch {
+	case m.showCSV:
+		m.queueTableReveal("csv", 0)
+	case m.showArchive:
+		m.queueTableReveal("archive", 0)
+	case m.state == stateObjectList && len(m.objectTable.Rows()) > 0:
+		m.queueTableReveal("objects", 0)
+	case m.state == stateBucketList && len(m.bucketTable.Rows()) > 0:
+		m.queueTableReveal("buckets", 0)
+	default:
+		m.tableReveal.Stop()
+		return nil
+	}
+	return m.flushTableReveal()
+}
 func (m *Model) currentName() string {
 	i := m.objectTable.Cursor()
 	if i >= 0 && i < len(m.objectMaps) {
@@ -177,7 +197,7 @@ func (m *Model) toggleStar() {
 
 func (m *Model) openCommands() {
 	m.destinations = nil
-	a := []ui.KeyHint{ui.H(":", "Jump to a name"), ui.H("r", "Refresh listing"), ui.H("ctrl+l", "Cycle layout"), ui.H("S", "Theme settings"), ui.H("?", "Keyboard shortcuts")}
+	a := []ui.KeyHint{ui.H(":", "Jump to a name"), ui.H("r", "Refresh listing"), ui.H("ctrl+l", "Cycle layout"), ui.H("ctrl+g", "Cycle animation style"), ui.H("S", "Theme settings"), ui.H("?", "Keyboard shortcuts")}
 	if m.state == stateBucketList {
 		a = append(a, ui.H("/", "Filter buckets"))
 		if len(m.bucketTable.SelectedRow()) > 0 {
@@ -237,6 +257,10 @@ func (m *Model) handleCommand(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "ctrl+l":
 		k.Code = 'l'
 		k.Mod = tea.ModCtrl
+	case "ctrl+g":
+		next := ui.CycleAnimationStyle(1)
+		m.confirmation = "Animation: " + string(next)
+		return m, m.previewAnimationStyle()
 	case "enter":
 		k.Code = tea.KeyEnter
 	default:

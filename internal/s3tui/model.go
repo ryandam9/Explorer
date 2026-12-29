@@ -1839,6 +1839,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.shimmer.Advance(v)
 	case ui.TableRevealTick:
 		return m, m.tableReveal.Advance(v)
+	case ui.AnimationChangedMsg:
+		if m.needsShimmer() {
+			return m, m.shimmer.Start(m.reduced())
+		}
+		return m, m.previewAnimationStyle()
 	case dismissToast:
 		if int(v) == m.toastID {
 			m.toast = ""

@@ -219,15 +219,16 @@ func TestThemeRowLiveApply(t *testing.T) {
 	t.Cleanup(func() { SetActiveTheme(origActive) })
 
 	s := NewSettingsModel(100, 40, "", nil)
-	// Up from the first role climbs the top rows: Background, Icons, Theme.
+	// Up from the first role climbs the top rows: Animation, Background, Icons, Theme.
 	s, _ = s.Update(key("up"))
-	if !s.onTheme || s.topRow != topBackground {
-		t.Fatalf("up from the first role should land on the background row (onTheme=%v row=%d)", s.onTheme, s.topRow)
+	if !s.onTheme || s.topRow != topAnimation {
+		t.Fatalf("up from the first role should land on the animation row (onTheme=%v row=%d)", s.onTheme, s.topRow)
 	}
 	s, _ = s.Update(key("up"))
 	s, _ = s.Update(key("up"))
+	s, _ = s.Update(key("up"))
 	if s.topRow != topTheme {
-		t.Fatalf("two more ups should reach the theme row, got row %d", s.topRow)
+		t.Fatalf("three more ups should reach the theme row, got row %d", s.topRow)
 	}
 	start := s.themeIdx
 	dir, want := "right", start+1
@@ -249,15 +250,28 @@ func TestThemeRowLiveApply(t *testing.T) {
 	}
 }
 
-// The icon and background rows flip their switches live (←/→, Space or
-// Enter), and a save writes both into the UI config.
+// The animation, background and icon rows flip/cycle live (←/→, Space or
+// Enter), and a save writes all of them into the UI config.
 func TestDisplaySwitches(t *testing.T) {
-	origNerd, origPaint := NerdFontEnabled(), PaintBackgroundEnabled()
-	t.Cleanup(func() { SetNerdFont(origNerd); SetPaintBackground(origPaint) })
+	origNerd, origPaint, origAnim := NerdFontEnabled(), PaintBackgroundEnabled(), AnimationStyleName()
+	t.Cleanup(func() {
+		SetNerdFont(origNerd)
+		SetPaintBackground(origPaint)
+		SetAnimationStyle(origAnim)
+	})
 	SetNerdFont(false)
 	SetPaintBackground(false)
+	SetAnimationStyle("aurora")
 
 	s := NewSettingsModel(100, 40, "", nil)
+	s, _ = s.Update(key("up")) // animation row
+	s, _ = s.Update(key("right"))
+	if ActiveAnimationStyle() != AnimBeam {
+		t.Fatalf("→ on animation row should step aurora → beam, got %q", ActiveAnimationStyle())
+	}
+	if !strings.Contains(s.View(), "beam") {
+		t.Error("the animation row should read 'beam' once selected")
+	}
 	s, _ = s.Update(key("up")) // background row
 	s, _ = s.Update(key("right"))
 	if !PaintBackgroundEnabled() {
@@ -354,10 +368,16 @@ func TestConsoleFixedSize(t *testing.T) {
 
 // Ctrl+S writes the display switches into ui alongside the theme.
 func TestSaveWritesDisplaySwitches(t *testing.T) {
-	origNerd, origPaint, origTheme := NerdFontEnabled(), PaintBackgroundEnabled(), getActiveTheme()
-	t.Cleanup(func() { SetNerdFont(origNerd); SetPaintBackground(origPaint); SetActiveTheme(origTheme) })
+	origNerd, origPaint, origAnim, origTheme := NerdFontEnabled(), PaintBackgroundEnabled(), AnimationStyleName(), getActiveTheme()
+	t.Cleanup(func() {
+		SetNerdFont(origNerd)
+		SetPaintBackground(origPaint)
+		SetAnimationStyle(origAnim)
+		SetActiveTheme(origTheme)
+	})
 	SetNerdFont(true)
 	SetPaintBackground(true)
+	SetAnimationStyle("beam")
 
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	s := NewSettingsModel(100, 40, path, &config.Config{})
@@ -374,7 +394,7 @@ func TestSaveWritesDisplaySwitches(t *testing.T) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.UI["paintbackground"] != true || doc.UI["nerdfont"] != true {
+	if doc.UI["paintbackground"] != true || doc.UI["nerdfont"] != true || doc.UI["animation"] != "beam" {
 		t.Errorf("saved ui section = %v", doc.UI)
 	}
 }

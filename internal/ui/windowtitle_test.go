@@ -112,8 +112,8 @@ func TestShellAppearancePanel(t *testing.T) {
 	}
 }
 
-// Every status bar advertises ^T once the panel is configured, before the
-// final (always-kept) hint.
+// Every status bar advertises ^G and ^T once the panel is configured, before
+// the final (always-kept) hint.
 func TestStatusBarAdvertisesAppearance(t *testing.T) {
 	hints := []KeyHint{H("↑/↓", "rows"), H("q", "quit")}
 	ConfigureSettings("", nil)
@@ -123,7 +123,30 @@ func TestStatusBarAdvertisesAppearance(t *testing.T) {
 	ConfigureSettings("", &config.Config{})
 	defer ConfigureSettings("", nil)
 	got := withAppHints(hints)
-	if len(got) != 3 || got[1].Key != "^T" || got[2].Key != "q" {
+	if len(got) != 4 || got[1].Key != "^G" || got[2].Key != "^T" || got[3].Key != "q" {
 		t.Errorf("hints = %v", got)
+	}
+}
+
+// ctrl+g cycles the active animation style, notifies the inner TUI so it can
+// preview immediately, and surfaces a toast naming the new style.
+func TestShellAnimationShortcut(t *testing.T) {
+	orig := AnimationStyleName()
+	t.Cleanup(func() { SetAnimationStyle(orig) })
+	SetAnimationStyle("aurora")
+
+	r := &recorder{}
+	sh := WithWindowTitle(r).(*shellModel)
+	sh.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+
+	sh.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	if ActiveAnimationStyle() != AnimBeam {
+		t.Fatalf("ctrl+g should cycle aurora → beam, got %q", ActiveAnimationStyle())
+	}
+	if r.other < 1 {
+		t.Error("ctrl+g should forward AnimationChangedMsg to the inner TUI")
+	}
+	if !strings.Contains(sh.toast, "beam") {
+		t.Errorf("shell toast should name the selected style, got %q", sh.toast)
 	}
 }
