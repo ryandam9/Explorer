@@ -149,4 +149,19 @@ func TestShellAnimationShortcut(t *testing.T) {
 	if !strings.Contains(sh.toast, "beam") {
 		t.Errorf("shell toast should name the selected style, got %q", sh.toast)
 	}
+	// Stale toast timer must not clear a newer toast; matching timer clears it.
+	firstID := sh.toastID
+	sh.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	sh.Update(shellToastDoneMsg{id: firstID})
+	if sh.toast == "" {
+		t.Error("stale toast timer cleared newer toast")
+	}
+	// Toast overlays the top-right without wiping left-side content on row 0.
+	if !strings.Contains(sh.View().Content, "screen") {
+		t.Error("toast overwrote row 0 content instead of overlaying")
+	}
+	sh.Update(shellToastDoneMsg{id: sh.toastID})
+	if sh.toast != "" {
+		t.Error("matching toast timer did not clear toast")
+	}
 }

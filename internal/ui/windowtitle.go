@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -68,10 +67,11 @@ type shellModel struct {
 	settingsOpen bool
 	settings     SettingsModel
 
-	toast string
+	toast   string
+	toastID int
 }
 
-type shellToastDoneMsg struct{}
+type shellToastDoneMsg struct{ id int }
 
 func (s *shellModel) Init() tea.Cmd { return s.inner.Init() }
 
@@ -106,7 +106,7 @@ func (s *shellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			next := CycleAnimationStyle(1)
 			mm, innerCmd := s.inner.Update(AnimationChangedMsg{Style: next})
 			s.inner = mm
-			toastCmd := s.showToast("Animation: " + string(next) + " — " + AnimationStyleDesc(next))
+			toastCmd := s.showToast("✦ Animation: "+string(next), 2*time.Second)
 			return s, tea.Batch(innerCmd, toastCmd)
 		}
 	case tea.MouseMsg:
@@ -116,15 +116,17 @@ func (s *shellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case SettingsSavedMsg:
 		if s.settingsOpen {
 			s.settingsOpen = false
-			return s, s.showToast("Appearance saved · theme " + m.Theme)
+			return s, s.showToast("✓ Appearance saved · "+m.Theme, 3*time.Second)
 		}
 	case SettingsErrMsg:
 		if s.settingsOpen {
 			s.settingsOpen = false
-			return s, s.showToast("Could not save appearance: " + m.Err.Error())
+			return s, s.showToast("⚠ Could not save appearance: "+m.Err.Error(), 4*time.Second)
 		}
 	case shellToastDoneMsg:
-		s.toast = ""
+		if m.id == s.toastID {
+			s.toast = ""
+		}
 		return s, nil
 	}
 
@@ -133,9 +135,11 @@ func (s *shellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return s, cmd
 }
 
-func (s *shellModel) showToast(text string) tea.Cmd {
+func (s *shellModel) showToast(text string, d time.Duration) tea.Cmd {
+	s.toastID++
+	id := s.toastID
 	s.toast = text
-	return tea.Tick(4*time.Second, func(time.Time) tea.Msg { return shellToastDoneMsg{} })
+	return tea.Tick(d, func(time.Time) tea.Msg { return shellToastDoneMsg{id: id} })
 }
 
 func (s *shellModel) View() tea.View {
@@ -161,13 +165,16 @@ func (s *shellModel) frame(frame string) string {
 		frame = OverlayCenter(frame, s.settings.View(), w, h)
 	}
 	if s.toast != "" && w > 0 {
-		toast := lipgloss.NewStyle().
-			Background(lipgloss.Color(ColorSuccess())).
-			Foreground(lipgloss.Color(ColorHighlightText())).
-			Padding(0, 2).Bold(true).Render(s.toast)
-		lines := strings.Split(frame, "\n")
-		lines[0] = lipgloss.PlaceHorizontal(w, lipgloss.Right, toast)
-		frame = strings.Join(lines, "\n")
+		bg := lipgloss.Color(ColorStatusBarBg())
+		accentBar := lipgloss.NewStyle().
+			Foreground(lipgloss.Color(ColorAccent())).
+			Background(bg).Render("▎ ")
+		body := lipgloss.NewStyle().
+			Foreground(lipgloss.Color(ColorStatusBarText())).
+			Background(bg).Bold(true).Render(s.toast + "  ")
+		pill := accentBar + body
+		x := max(0, w-lipgloss.Width(pill)-1)
+		frame = Overlay(frame, pill, x, 0)
 	}
 	return Paint(frame, w, h)
 }
