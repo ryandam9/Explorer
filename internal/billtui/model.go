@@ -132,14 +132,28 @@ type Model struct {
 	spin   spinner.Model
 	status string // transient message in the status bar (copy/export results)
 
+	reducedMotion bool
+	shimmer       shimmerAnim
+	reveal        revealAnim
+	resReveal     revealAnim
+
 	debug debugpane.Model // "~" live activity overlay
 
 	width, height int
 }
 
+// Option configures optional behaviour on the live bill TUI.
+type Option func(*Model)
+
+// WithReducedMotion disables animated loading shimmers and staggered reveals
+// so data renders immediately in a single frame.
+func WithReducedMotion(on bool) Option {
+	return func(m *Model) { m.reducedMotion = on }
+}
+
 // New builds the live bill TUI for the period [start, end). interval is the
 // auto-refresh cadence; profile feeds the SSO login hint on auth errors.
-func New(ctx context.Context, api billing.API, start, end time.Time, label string, interval time.Duration, profile string) Model {
+func New(ctx context.Context, api billing.API, start, end time.Time, label string, interval time.Duration, profile string, opts ...Option) Model {
 	sp := spinner.New()
 	sp.Spinner = spinner.MiniDot
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent()))
@@ -157,7 +171,7 @@ func New(ctx context.Context, api billing.API, start, end time.Time, label strin
 		table.WithFrozenColumns(2),
 	)
 
-	return Model{
+	m := Model{
 		ctx:      ctx,
 		api:      api,
 		interval: interval,
@@ -176,13 +190,22 @@ func New(ctx context.Context, api billing.API, start, end time.Time, label strin
 		sortCol:  -1,
 		spin:     sp,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&m)
+		}
+	}
+	if !m.reducedMotion {
+		m.shimmer = shimmerAnim{id: 1, active: true}
+	}
+	return m
 }
 
 // PageTitle implements ui.Titled.
 func (m Model) PageTitle() string { return "Bill › " + m.start.Format("January 2006") }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.fetchCmd(), m.spin.Tick)
+	return tea.Batch(m.fetchCmd(), m.spin.Tick, m.shimmer.tickCmd())
 }
 
 // fetchCmd fetches the bill off the Update loop.
@@ -245,19 +268,65 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
 
+	case shimmerTickMsg:
+		if !m.fetching && !m.resFetching {
+			m.shimmer.stop()
+			return m, nil
+		}
+		return m, m.shimmer.advance(msg.id)
+
+	case animTickMsg:
+		switch msg.target {
+		case animTargetResources:
+			return m, m.resReveal.advance(msg.id, animTargetResources)
+		default:
+			return m, m.reveal.advance(msg.id, animTargetMain)
+		}
+
 	case billMsg:
 		m.fetching = false
+		if !m.resFetching {
+			m.shimmer.stop()
+		}
 		if msg.err != nil {
 			m.fetchErr = friendlyError(msg.err, m.profile)
 			// Keep the previous bill on screen and retry on the next tick.
 			return m, m.scheduleTick()
 		}
+		prev := m.bill
+		var prevAmounts map[string]float64
+		var fromTotal float64
+		if prev != nil {
+			fromTotal = prev.Total
+			prevAmounts = make(map[string]float64, len(prev.Lines)+len(m.totals))
+			for _, l := range prev.Lines {
+				prevAmounts[l.Key()] = l.Amount
+			}
+			for _, t := range summarizeByService(prev.Lines) {
+				prevAmounts[t.Service] = t.Amount
+			}
+		}
 		m.fetchErr = ""
-		m.deltas = diffBills(m.bill, msg.bill)
+		m.deltas = diffBills(prev, msg.bill)
 		m.bill = msg.bill
 		m.updated = time.Now()
 		m.rebuild()
-		return m, m.scheduleTick()
+
+		var animCmd tea.Cmd
+		if msg.bill != nil && len(msg.bill.Lines) > 0 {
+			visRows := max(1, m.tbl.Height())
+			if m.summary {
+				visRows = min(visRows, max(1, len(m.totals)))
+			} else {
+				visRows = min(visRows, max(1, len(m.visible)))
+			}
+			if prev == nil {
+				animCmd = m.reveal.start(revealInitial, initialRevealFrames, 0, msg.bill.Total, visRows, nil, m.reducedMotion, animTargetMain)
+			} else if len(m.deltas) > 0 || fromTotal != msg.bill.Total {
+				animCmd = m.reveal.start(revealRefresh, refreshRevealFrames, fromTotal, msg.bill.Total, visRows, prevAmounts, m.reducedMotion, animTargetMain)
+			}
+		}
+		return m, tea.Batch(m.scheduleTick(), animCmd)
 
 	case tickMsg:
 		if msg.id != m.timerID || m.fetching {
@@ -271,6 +340,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // a stale fetch for a closed overlay
 		}
 		m.resFetching = false
+		if !m.fetching {
+			m.shimmer.stop()
+		}
 		m.resRows, m.resStart = msg.rows, msg.start
 		if msg.err != nil {
 			if errors.Is(msg.err, billing.ErrResourceDataDisabled) {
@@ -278,6 +350,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.resErr = friendlyError(msg.err, m.profile)
 			}
+			return m, nil
+		}
+		if len(m.resRows) > 0 {
+			var resTotal float64
+			for _, r := range m.resRows {
+				resTotal += r.Amount
+			}
+			vis := min(len(m.resRows), max(1, m.resVisibleRows()))
+			return m, m.resReveal.start(revealInitial, resRevealFrames, 0, resTotal, vis, nil, m.reducedMotion, animTargetResources)
 		}
 		return m, nil
 
@@ -330,6 +411,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "esc", "q", "enter", "?", "x", ui.KeyAbout:
 			m.overlay = overlayNone
 			m.resService = ""
+			m.resReveal.stop()
 		case "y":
 			// Copy the whole detail panel so it can be shared as-is, without the
 			// table behind the overlay coming along.
@@ -346,10 +428,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "/":
+		m.reveal.stop()
 		m.filtering = true
 		m.filter.Focus()
 		return m, textinput.Blink
 	case "enter":
+		m.reveal.stop()
 		if m.summary {
 			// Drill from a service's total into the usage types behind it: the
 			// filter is the mechanism the detailed view already has for that,
@@ -357,6 +441,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if svc := m.selectedService(); svc != "" {
 				m.filter.SetValue(svc)
 				m.setSummary(false)
+				return m, m.startSwitchReveal()
 			}
 			return m, nil
 		}
@@ -365,23 +450,28 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "T":
 		m.setSummary(!m.summary)
+		return m, m.startSwitchReveal()
 	case "z":
 		m.hideZero = !m.hideZero
 		m.rebuild()
+		return m, m.startSwitchReveal()
 	case "u":
 		if !m.fetching {
 			m.fetching = true
-			return m, tea.Batch(m.fetchCmd(), m.spin.Tick)
+			return m, tea.Batch(m.fetchCmd(), m.spin.Tick, m.shimmer.start(m.reducedMotion))
 		}
 	case "x":
 		if svc := m.selectedService(); svc != "" && !m.resFetching {
+			m.reveal.stop()
+			m.resReveal.stop()
 			m.overlay = overlayResources
 			m.resService = svc
 			m.resRows, m.resErr, m.resScroll = nil, "", 0
 			m.resFetching = true
-			return m, tea.Batch(m.resourcesCmd(svc), m.spin.Tick)
+			return m, tea.Batch(m.resourcesCmd(svc), m.spin.Tick, m.shimmer.start(m.reducedMotion))
 		}
 	case "s":
+		m.reveal.stop()
 		// Cycle: natural cost ranking (-1) → each data column → back. The "#"
 		// column (index 0) is a positional counter, so it is skipped. Numeric
 		// columns start descending (biggest first).
@@ -394,17 +484,21 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.sortAsc = !m.numericColumn(m.sortCol)
 		m.rebuild()
 	case "R":
+		m.reveal.stop()
 		if m.sortCol > 0 {
 			m.sortAsc = !m.sortAsc
 			m.rebuild()
 		}
 	case "r":
+		m.reveal.stop()
 		m.filter.SetValue("")
 		m.sortCol = -1
 		m.rebuild()
 	case "<", ",":
+		m.reveal.stop()
 		m.tbl.ScrollLeft()
 	case ">", ".":
+		m.reveal.stop()
 		m.tbl.ScrollRight()
 	case "y":
 		if m.summary {
@@ -426,11 +520,34 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ui.KeyDebug:
 		m.debug.Open(m.width, m.height)
 	default:
+		// If the user starts navigating during a reveal, snap immediately so
+		// the cursor never lands on an unrevealed row.
+		if m.reveal.active() {
+			m.reveal.stop()
+		}
 		var cmd tea.Cmd
 		m.tbl, cmd = m.tbl.Update(msg)
 		return m, cmd
 	}
 	return m, nil
+}
+
+// startSwitchReveal kicks off a snappy cascade when switching between detail
+// and summary or toggling zero-cost rows, keeping the bill total steady.
+func (m *Model) startSwitchReveal() tea.Cmd {
+	if m.bill == nil {
+		return nil
+	}
+	n := len(m.visible)
+	if m.summary {
+		n = len(m.totals)
+	}
+	if n == 0 {
+		m.reveal.stop()
+		return nil
+	}
+	visRows := min(n, max(1, m.tbl.Height()))
+	return m.reveal.start(revealSwitch, switchRevealFrames, m.bill.Total, m.bill.Total, visRows, nil, m.reducedMotion, animTargetMain)
 }
 
 // scrollResources moves the resource list by n lines, stopping at the last
@@ -440,6 +557,7 @@ func (m *Model) scrollResources(n int) {
 	if m.overlay != overlayResources || len(m.resRows) == 0 {
 		return
 	}
+	m.resReveal.stop()
 	m.resScroll += n
 	if max := m.resMaxScroll(); m.resScroll > max {
 		m.resScroll = max

@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
 	"github.com/ryandam9/aws_explorer/internal/auth"
@@ -87,7 +90,7 @@ per-resource drill-down). The call is read-only.`,
 			start, end = billing.MonthToDate(now)
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer cancel()
 
 		// Cost Explorer is global; pin the client to the endpoint's region
@@ -108,7 +111,8 @@ per-resource drill-down). The call is read-only.`,
 			ui.InitFromConfig(AppConfig.UI)
 			SilenceScanLogs()
 			label := billing.PeriodLabel(start, end, now)
-			m := billtui.New(ctx, api, start, end, label, billInterval, AppConfig.AWS.Profile)
+			m := billtui.New(ctx, api, start, end, label, billInterval, AppConfig.AWS.Profile,
+				billtui.WithReducedMotion(AppConfig.UI.ReducedMotion))
 			p := tea.NewProgram(ui.WithWindowTitle(m), tea.WithContext(ctx))
 			if _, err := p.Run(); err != nil {
 				return fmt.Errorf("running bill TUI: %w", err)
@@ -116,8 +120,20 @@ per-resource drill-down). The call is read-only.`,
 			return nil
 		}
 
-		fmt.Fprintf(os.Stderr, "Fetching the bill for %s…\n", billing.PeriodLabel(start, end, now))
+		period := billing.PeriodLabel(start, end, now)
+		reduced := AppConfig.UI.ReducedMotion
+		animateCLI := !reduced && strings.EqualFold(outputFormat, "table") && isatty.IsTerminal(os.Stdout.Fd())
+
+		var stopProgress func()
+		if !reduced && isatty.IsTerminal(os.Stderr.Fd()) {
+			stopProgress = billing.StartProgress(os.Stderr, fmt.Sprintf("Fetching the bill for %s", period))
+		} else {
+			fmt.Fprintf(os.Stderr, "Fetching the bill for %s…\n", period)
+		}
 		bill, err := billing.Fetch(ctx, api, start, end)
+		if stopProgress != nil {
+			stopProgress()
+		}
 		if err != nil {
 			if hint, ok := awserr.LoginHint(err, AppConfig.AWS.Profile); ok {
 				return fmt.Errorf("%s", hint)
@@ -126,7 +142,16 @@ per-resource drill-down). The call is read-only.`,
 		}
 
 		if len(bill.Lines) == 0 && strings.EqualFold(outputFormat, "table") {
-			fmt.Printf("Nothing billed for %s.\n", billing.PeriodLabel(start, end, now))
+			fmt.Printf("Nothing billed for %s.\n", period)
+			return nil
+		}
+		if animateCLI {
+			if err := billing.RenderAnimated(ctx, os.Stdout, bill, noHeader); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil
+				}
+				return fmt.Errorf("rendering the bill: %w", err)
+			}
 			return nil
 		}
 		if err := billing.Render(os.Stdout, bill, outputFormat, noHeader); err != nil {

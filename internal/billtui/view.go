@@ -78,6 +78,9 @@ func (m Model) headerView() string {
 
 	var state string
 	switch {
+	case m.fetching && m.bill == nil:
+		state = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent())).
+			Render(m.spin.View() + " fetching bill…")
 	case m.fetching:
 		state = ui.MutedStyle().Render(m.spin.View() + " refreshing…")
 	case !m.updated.IsZero():
@@ -89,15 +92,25 @@ func (m Model) headerView() string {
 	line1 := lipgloss.JoinHorizontal(lipgloss.Top, title, "  ", paid, "  ", state)
 
 	var parts []string
+	var rollingTotal bool
 	if m.bill != nil {
-		total := "total " + billing.FormatAmount(m.bill.Total, m.bill.Currency)
+		rollingTotal = m.reveal.active() && (m.reveal.kind == revealInitial || m.reveal.kind == revealRefresh)
+		total := "total " + billing.FormatAmount(m.displayTotal(), m.bill.Currency)
 		if m.bill.Estimated {
 			total += " (estimated)"
 		}
-		parts = append(parts, total, fmt.Sprintf("%d line item(s)", len(m.bill.Lines)))
+		if rollingTotal {
+			total = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent())).Bold(true).Render(total)
+		}
+		parts = append(parts, total, fmt.Sprintf("%d line item(s)", m.displayLineCount()))
 	}
 	parts = append(parts, fmt.Sprintf("auto-refresh %s", m.interval))
-	line2 := ui.MutedStyle().Render(strings.Join(parts, " · "))
+	var line2 string
+	if rollingTotal && len(parts) > 1 {
+		line2 = parts[0] + ui.MutedStyle().Render(" · "+strings.Join(parts[1:], " · "))
+	} else {
+		line2 = ui.MutedStyle().Render(strings.Join(parts, " · "))
+	}
 	line2 += "  " + lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorWarning())).
 		Render("· Cost Explorer is a paid API — every refresh is a $0.01 request")
 	if m.fetchErr != "" {
@@ -115,13 +128,22 @@ func (m Model) headerView() string {
 }
 
 func (m Model) bodyView() string {
+	title := "Costs"
+	if m.summary {
+		title = "Cost by service"
+	}
+	if m.bill == nil && m.fetching {
+		return m.renderFetchingPanel(title)
+	}
 	if m.bill != nil && len(m.bill.Lines) == 0 && !m.fetching {
 		msg := ui.SuccessStyle().Render("✓ Nothing billed in this period.")
 		return lipgloss.NewStyle().Padding(1, 2).Render(msg)
 	}
-	title := "Costs"
-	if m.summary {
-		title = "Cost by service"
+	if m.reveal.active() {
+		tbl := m.tbl
+		tbl.FormatCell = m.formatRevealCell
+		tbl.UpdateViewport()
+		return ui.TablePanel(&tbl, true, title)
 	}
 	return ui.TablePanel(&m.tbl, true, title)
 }
@@ -372,6 +394,9 @@ func (m Model) resHeader(w int) string {
 	for _, r := range m.resRows {
 		shown += r.Amount
 	}
+	if m.resReveal.active() {
+		shown = lerp(0, shown, easeOutQuart(m.resReveal.progress()))
+	}
 
 	// Three separate facts, so three bullets. Run together as a paragraph they
 	// wrapped into a block of grey that reads as boilerplate — and the second
@@ -485,7 +510,18 @@ func (m Model) resourcesOverlay() string {
 
 	switch {
 	case m.resFetching:
-		pad(m.spin.View()+" fetching resource costs…", ui.MutedStyle().Render("Esc closes"))
+		loadingLines := []string{
+			m.spin.View() + " fetching resource costs…",
+			renderScannerBar(min(w, 34), m.shimmer.step, m.reducedMotion),
+		}
+		if !m.reducedMotion && rows > 3 {
+			loadingLines = append(loadingLines, "")
+			colWidths := []int{10, max(6, w-16)}
+			for r := 0; len(loadingLines) < rows; r++ {
+				loadingLines = append(loadingLines, renderSkeletonRow(r, w, colWidths, m.shimmer.step))
+			}
+		}
+		pad(strings.Join(loadingLines, "\n"), ui.MutedStyle().Render("Esc closes"))
 	case m.resErr != "":
 		pad(ui.ErrorStyle().Width(w).Render("⚠ "+m.resErr), ui.MutedStyle().Render("Esc closes"))
 	case len(m.resRows) == 0:
@@ -509,8 +545,32 @@ func (m Model) resourcesOverlay() string {
 		// rows do not reflow the moment the list grows past one page.
 		bodyW := w - 2
 		amount := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorText())).Width(12)
+		accentAmount := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorAccent())).Width(12)
+		mutedAmount := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted())).Width(12)
 		var list []string
-		for _, r := range m.resRows[start:end] {
+		for idx, r := range m.resRows[start:end] {
+			if m.resReveal.active() {
+				rp := rowProgress(idx, m.resReveal.viewportRows, m.resReveal.progress())
+				if rp <= 0 {
+					list = append(list, lipgloss.NewStyle().Width(bodyW).Render(""))
+					continue
+				}
+				eased := easeOutCubic(rp)
+				amtText := billing.FormatAmount(r.Amount*eased, currency)
+				resText := fmt.Sprintf("%s  (%s %s)", r.Resource, billing.FormatQty(r.Quantity*eased), r.Unit)
+				amtStyle := amount
+				textStyle := lipgloss.NewStyle().Width(bodyW - 12).MaxWidth(bodyW - 12)
+				if rp < 0.35 {
+					amtStyle = mutedAmount
+					textStyle = textStyle.Foreground(lipgloss.Color(ui.ColorMuted()))
+				} else if rp < 0.85 {
+					amtStyle = accentAmount
+				}
+				list = append(list, lipgloss.JoinHorizontal(lipgloss.Top,
+					amtStyle.Render(amtText),
+					textStyle.Render(resText)))
+				continue
+			}
 			list = append(list, lipgloss.JoinHorizontal(lipgloss.Top,
 				amount.Render(billing.FormatAmount(r.Amount, currency)),
 				lipgloss.NewStyle().Width(bodyW-12).MaxWidth(bodyW-12).Render(
